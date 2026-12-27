@@ -1,0 +1,3133 @@
+/* ═══════════════════════════════════════════════════════════════════════════
+   MP3Player PWA — app.js
+   Swift Playgrounds v28 (ContentView.swift) 기능을 웹으로 이식한 독립형 뮤직 플레이어.
+
+   · 로컬 MP3(.m4a/.wav 등): IndexedDB에 원본 바이너리 저장 + <audio> 재생
+   · YouTube: 공식 IFrame Player API(https://www.youtube.com/iframe_api)로 소리만 재생
+   · 저장 키(v28 동일): SavedTracks_v1, SavedPlaylists_v1, ActiveQueueIDs_v1,
+     RecentTrackIDs_v1, CurrentTrackID_v1, PlaybackRate_v1, FolderProgress_v1, TrackABRegions_v1
+   ═══════════════════════════════════════════════════════════════════════════ */
+(function () {
+  'use strict';
+
+  /* ───────────────────────── 1. 상수 ───────────────────────── */
+  const APP_VERSION = '1.0.0';
+
+  const KEYS = {
+    tracks: 'SavedTracks_v1',
+    playlists: 'SavedPlaylists_v1',
+    queue: 'ActiveQueueIDs_v1',
+    recent: 'RecentTrackIDs_v1',
+    current: 'CurrentTrackID_v1',
+    rate: 'PlaybackRate_v1',
+    progress: 'FolderProgress_v1',
+    ab: 'TrackABRegions_v1',
+    // PWA 확장 키
+    theme: 'Theme_v1',
+    bannerDismissed: 'InstallBannerDismissed_v1',
+    lastUpdated: 'LastUpdated_v1'
+  };
+  const ALL_STORAGE_KEYS = Object.values(KEYS);
+
+  const DB_NAME = 'mp3player-pwa-db';
+  const DB_VERSION = 1;
+  const STORE = 'blobs';
+
+  const RATE_MIN = 0.5;
+  const RATE_MAX = 2.0;
+  const SEEK_STEP = 15;
+  const NP_RATES = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
+  const QUICK_RATES = [0.75, 1, 1.25, 1.5, 2];
+  const DEFAULT_FOLDER = '기본 폴더';
+  const YT_FOLDER = 'YouTube';
+  const TAB_LABELS = { home: '홈', playlists: '플레이리스트', library: '보관함', search: '검색' };
+  const AUDIO_EXT_RE = /\.(mp3|m4a|m4a|wav|aac|flac|ogg|oga|opus|caf|aiff?)$/i;
+
+  const REPEAT_ORDER = { off: 'all', all: 'one', one: 'off' };
+  const REPEAT_LABEL = { off: '반복 끔', all: '전체 반복', one: '한 곡 반복' };
+
+  /* ───────────────────────── 2. 유틸 ───────────────────────── */
+  const $ = (sel, root) => (root || document).querySelector(sel);
+  const $$ = (sel, root) => Array.from((root || document).querySelectorAll(sel));
+
+  function esc(value) {
+    return String(value == null ? '' : value).replace(/[&<>"']/g, (c) => (
+      { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]
+    ));
+  }
+  function icon(name, cls) {
+    return `<svg class="icon${cls ? ' ' + cls : ''}" aria-hidden="true"><use href="#i-${name}"></use></svg>`;
+  }
+  function uuid() {
+    try {
+      if (window.crypto && typeof window.crypto.randomUUID === 'function') return window.crypto.randomUUID();
+    } catch (e) { /* fallthrough */ }
+    return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+      const r = (Math.random() * 16) | 0;
+      const v = c === 'x' ? r : (r & 0x3) | 0x8;
+      return v.toString(16);
+    });
+  }
+  function clamp(v, min, max) { return Math.max(min, Math.min(max, v)); }
+  function pad2(n) { return n < 10 ? '0' + n : String(n); }
+  function fmt(seconds) {
+    const v = Math.max(0, Math.floor(Number(seconds) || 0));
+    return `${Math.floor(v / 60)}:${pad2(v % 60)}`;
+  }
+  function fmtRate(r) {
+    const n = Math.round((Number(r) || 1) * 100) / 100;
+    return `${n}x`;
+  }
+  function relLabel(iso) {
+    const d = new Date(iso);
+    const t = d.getTime();
+    if (!Number.isFinite(t)) return '방금 업데이트됨';
+    const mins = Math.max(1, Math.floor((Date.now() - t) / 60000));
+    if (mins < 60) return `${mins}분 전 업데이트됨`;
+    const hours = Math.floor(mins / 60);
+    if (hours < 24) return `${hours}시간 전 업데이트됨`;
+    const days = Math.floor(hours / 24);
+    if (days < 30) return `${days}일 전 업데이트됨`;
+    return `${d.getMonth() + 1}월 ${d.getDate()}일 업데이트됨`;
+  }
+  function arraysEqual(a, b) {
+    if (!a || !b || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+    return true;
+  }
+  function formatBytes(n) {
+    const num = Number(n);
+    if (!Number.isFinite(num) || num <= 0) return '0 B';
+    const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+    let i = Math.floor(Math.log(num) / Math.log(1024));
+    i = Math.min(i, units.length - 1);
+    const v = num / Math.pow(1024, i);
+    return `${v >= 100 || i === 0 ? Math.round(v) : v.toFixed(1)} ${units[i]}`;
+  }
+  function isStandalone() {
+    try {
+      if (window.matchMedia && (window.matchMedia('(display-mode: standalone)').matches || window.matchMedia('(display-mode: fullscreen)').matches)) return true;
+      if (window.navigator.standalone === true) return true;
+    } catch (e) { /* ignore */ }
+    return false;
+  }
+  function platformInfo() {
+    const ua = navigator.userAgent || '';
+    const iPadOS = /Macintosh/.test(ua) && (navigator.maxTouchPoints || 0) > 1;
+    const ios = /iPhone|iPad|iPod/.test(ua) || iPadOS;
+    const android = /Android/.test(ua);
+    return { ios, android, iPadOS };
+  }
+  function titleFromFileName(name) {
+    let s = String(name || '').replace(/\.[^.]+$/, '');
+    s = s.replace(/_/g, ' ').replace(/\s+/g, ' ').trim();
+    s = s.replace(/^\d{1,3}[\s.\-)\]]+/, '').trim(); // 앞의 트랙 번호(예: "01 - ") 제거
+    return s || '제목 없음';
+  }
+  function debounce(fn, ms) {
+    let t = null;
+    return function () { const args = arguments; clearTimeout(t); t = setTimeout(() => fn.apply(null, args), ms); };
+  }
+
+  /* localStorage 래퍼 (사파리 사생활 보호 모드에서도 죽지 않게) */
+  function lsGet(key) { try { return window.localStorage.getItem(key); } catch (e) { return null; } }
+  function lsSet(key, value) { try { window.localStorage.setItem(key, value); return true; } catch (e) { return false; } }
+  function lsRemove(key) { try { window.localStorage.removeItem(key); } catch (e) { /* ignore */ } }
+  function lsGetJSON(key, fallback) {
+    const raw = lsGet(key);
+    if (raw == null) return fallback;
+    try { const v = JSON.parse(raw); return v == null ? fallback : v; } catch (e) { return fallback; }
+  }
+  function lsSetJSON(key, value) { return lsSet(key, JSON.stringify(value)); }
+
+  /* ───────────────────────── 3. IndexedDB ───────────────────────── */
+  let dbPromise = null;
+
+  function openDB() {
+    if (dbPromise) return dbPromise;
+    dbPromise = new Promise((resolve, reject) => {
+      if (!('indexedDB' in window)) { reject(new Error('IndexedDB를 사용할 수 없어요.')); return; }
+      let req;
+      try { req = window.indexedDB.open(DB_NAME, DB_VERSION); } catch (e) { reject(e); return; }
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(STORE)) db.createObjectStore(STORE);
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error || new Error('IndexedDB 열기 실패'));
+      req.onblocked = () => reject(new Error('IndexedDB blocked'));
+    }).catch((err) => { dbPromise = null; throw err; });
+    return dbPromise;
+  }
+  function txDone(tx) {
+    return new Promise((resolve, reject) => {
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = () => reject(tx.error || new Error('IndexedDB 오류'));
+      tx.onabort = () => reject(tx.error || new Error('IndexedDB 중단'));
+    });
+  }
+  async function idbGet(key) {
+    const db = await openDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE, 'readonly');
+      const req = tx.objectStore(STORE).get(key);
+      req.onsuccess = () => resolve(req.result || null);
+      req.onerror = () => reject(req.error);
+    });
+  }
+  async function idbPut(key, value) {
+    const db = await openDB();
+    const tx = db.transaction(STORE, 'readwrite');
+    tx.objectStore(STORE).put(value, key);
+    return txDone(tx);
+  }
+  async function idbDelete(key) {
+    const db = await openDB();
+    const tx = db.transaction(STORE, 'readwrite');
+    tx.objectStore(STORE).delete(key);
+    return txDone(tx);
+  }
+  async function idbKeys() {
+    const db = await openDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE, 'readonly');
+      const req = tx.objectStore(STORE).getAllKeys();
+      req.onsuccess = () => resolve(req.result || []);
+      req.onerror = () => reject(req.error);
+    });
+  }
+  function idbDeleteDatabase() {
+    return new Promise((resolve) => {
+      try {
+        const req = window.indexedDB.deleteDatabase(DB_NAME);
+        req.onsuccess = () => resolve(true);
+        req.onerror = () => resolve(false);
+        req.onblocked = () => resolve(false);
+      } catch (e) { resolve(false); }
+    });
+  }
+
+  /* ───────────────────────── 4. 상태 ───────────────────────── */
+  const state = {
+    tracks: [],
+    playlists: [],
+    activeQueueIDs: [],
+    currentTrackID: null,
+    recentTrackIDs: [],
+    folderProgress: {},
+    abRegions: {},
+    playbackRate: 1.0,
+
+    isPlaying: false,
+    isShuffle: false,
+    repeatMode: 'all', // v28 기본값: 전체 반복
+    currentTime: 0,
+    duration: 0,
+    abStart: null,
+    abEnd: null,
+    abLoopEnabled: false,
+
+    searchText: '',
+    lastUpdated: new Date().toISOString(),
+    tab: 'library',
+    selectedPlaylistID: null,
+    themePref: 'system',
+    recentLimit: 30,
+
+    // 재생 엔진 내부
+    ytActive: false,
+    ytWantedPlaying: false,
+    ytResumeTime: 0,
+    ytPlayerPresent: false,
+    ytVideoOn: false,
+    audioReady: false,
+    currentObjectURL: null,
+    lastProgressSave: 0,
+    dragging: false,
+    pendingPickerTarget: null,
+    assignTrackID: null,
+    ytTargetPlaylistID: null,
+    actionContext: null
+  };
+
+  const artworkURLs = new Map(); // trackID(local) -> objectURL
+  const audioEl = $('#audioEl');
+
+  /* ───────────────────────── 5. 데이터 접근 헬퍼 ───────────────────────── */
+  function trackByID(id) { return state.tracks.find((t) => t.id === id) || null; }
+  function currentTrack() { return state.currentTrackID ? trackByID(state.currentTrackID) : null; }
+  function playlistByID(id) { return state.playlists.find((p) => p.id === id) || null; }
+  function defaultPlaylist(name) {
+    return { id: uuid(), name, trackIDs: [], updatedAt: new Date().toISOString() };
+  }
+  function progressKey(track) {
+    return track.kind === 'yt' ? `${YT_FOLDER}/${track.videoID}` : track.folder;
+  }
+  function abKey(track) {
+    return track.kind === 'yt' ? `${track.folder}/${track.videoID}` : `${track.folder}/${track.fileName}`;
+  }
+  function trackArtURL(track) {
+    if (!track) return null;
+    if (track.kind === 'yt') return `https://i.ytimg.com/vi/${encodeURIComponent(track.videoID)}/hqdefault.jpg`;
+    return artworkURLs.get(track.id) || null;
+  }
+  function filteredTracks() {
+    const q = state.searchText.trim().toLowerCase();
+    if (!q) return state.tracks;
+    return state.tracks.filter((t) =>
+      (t.title || '').toLowerCase().includes(q) ||
+      (t.artist || '').toLowerCase().includes(q) ||
+      (t.folder || '').toLowerCase().includes(q)
+    );
+  }
+  function visibleQueueIDs() {
+    if (state.tab === 'search') return filteredTracks().map((t) => t.id);
+    return state.tracks.map((t) => t.id);
+  }
+  function allQueueIDs() { return state.tracks.map((t) => t.id); }
+
+  /* ───────────────────────── 6. 저장 ───────────────────────── */
+  function normalizeSavedTrack(item) {
+    if (!item || typeof item !== 'object' || !item.id) return null;
+    const base = {
+      id: String(item.id),
+      folder: item.folder || DEFAULT_FOLDER,
+      title: item.title || '제목 없음',
+      artist: item.artist || 'MP3',
+      duration: Number(item.duration) || 0,
+      addedAt: item.addedAt || new Date().toISOString()
+    };
+    if (item.youtubeVideoID) {
+      return Object.assign(base, {
+        kind: 'yt',
+        videoID: String(item.youtubeVideoID),
+        folder: item.folder || YT_FOLDER,
+        artist: item.artist || 'YouTube Audio',
+        title: item.title || `YouTube (${item.youtubeVideoID})`,
+        hasArtwork: false
+      });
+    }
+    if (item.relativePath) {
+      return Object.assign(base, {
+        kind: 'local',
+        fileName: String(item.relativePath),
+        hasArtwork: !!item.artworkFile,
+        size: typeof item.size === 'number' ? item.size : null
+      });
+    }
+    return null;
+  }
+
+  function saveTracks() {
+    const encoded = state.tracks.map((t) => ({
+      id: t.id,
+      relativePath: t.kind === 'local' ? t.fileName : '',
+      folder: t.folder,
+      title: t.title,
+      artist: t.artist,
+      duration: t.duration,
+      artworkFile: t.kind === 'local' && t.hasArtwork ? `${t.id}.jpg` : null,
+      youtubeVideoID: t.kind === 'yt' ? t.videoID : null,
+      addedAt: t.addedAt,
+      size: t.kind === 'local' ? (t.size == null ? null : t.size) : null
+    }));
+    lsSetJSON(KEYS.tracks, encoded);
+  }
+  function savePlaylists() { lsSetJSON(KEYS.playlists, state.playlists); }
+  function saveProgress() { lsSetJSON(KEYS.progress, state.folderProgress); }
+  function saveABRegions() { lsSetJSON(KEYS.ab, state.abRegions); }
+  function saveRate() { lsSet(KEYS.rate, String(state.playbackRate)); }
+  function saveLastUpdated() { state.lastUpdated = new Date().toISOString(); lsSet(KEYS.lastUpdated, state.lastUpdated); }
+  function saveSessionState() {
+    lsSetJSON(KEYS.queue, state.activeQueueIDs);
+    lsSetJSON(KEYS.recent, state.recentTrackIDs);
+    if (state.currentTrackID) lsSet(KEYS.current, state.currentTrackID);
+    else lsRemove(KEYS.current);
+  }
+
+  function loadAllState() {
+    return (async () => {
+      // 플레이리스트
+      const plRaw = lsGetJSON(KEYS.playlists, null);
+      if (Array.isArray(plRaw)) {
+        state.playlists = plRaw
+          .filter((p) => p && p.id && typeof p.name === 'string')
+          .map((p) => ({
+            id: String(p.id),
+            name: p.name || '이름 없는 목록',
+            trackIDs: Array.isArray(p.trackIDs) ? p.trackIDs.map(String) : [],
+            updatedAt: p.updatedAt || new Date().toISOString()
+          }));
+      }
+      if (!Array.isArray(plRaw)) { state.playlists = [defaultPlaylist('발라드')]; savePlaylists(); }
+
+      // 트랙 (IndexedDB에 원본이 없는 로컬 항목은 제외)
+      let keys = new Set();
+      try { keys = new Set(await idbKeys()); } catch (e) { keys = new Set(); }
+      const trRaw = lsGetJSON(KEYS.tracks, []);
+      const tracks = [];
+      if (Array.isArray(trRaw)) {
+        for (const item of trRaw) {
+          const t = normalizeSavedTrack(item);
+          if (!t) continue;
+          if (t.kind === 'local' && keys.size && !keys.has(t.id)) continue;
+          tracks.push(t);
+        }
+      }
+      state.tracks = tracks;
+      const valid = new Set(tracks.map((t) => t.id));
+
+      const q = lsGetJSON(KEYS.queue, []);
+      state.activeQueueIDs = Array.isArray(q) ? q.map(String).filter((id) => valid.has(id)) : [];
+      if (!state.activeQueueIDs.length) state.activeQueueIDs = tracks.map((t) => t.id);
+
+      const rec = lsGetJSON(KEYS.recent, []);
+      state.recentTrackIDs = Array.isArray(rec) ? rec.map(String).filter((id) => valid.has(id)) : [];
+
+      const prog = lsGetJSON(KEYS.progress, {});
+      state.folderProgress = (prog && typeof prog === 'object' && !Array.isArray(prog)) ? prog : {};
+
+      const ab = lsGetJSON(KEYS.ab, {});
+      state.abRegions = (ab && typeof ab === 'object' && !Array.isArray(ab)) ? ab : {};
+
+      const rate = parseFloat(lsGet(KEYS.rate));
+      state.playbackRate = (rate >= RATE_MIN && rate <= RATE_MAX) ? Math.round(rate * 20) / 20 : 1.0;
+
+      const pref = lsGet(KEYS.theme);
+      state.themePref = (pref === 'dark' || pref === 'light' || pref === 'system') ? pref : 'system';
+
+      state.lastUpdated = lsGet(KEYS.lastUpdated) || new Date().toISOString();
+
+      // 플레이리스트에서 사라진 곡 ID 정리
+      let changed = false;
+      for (const pl of state.playlists) {
+        const filtered = pl.trackIDs.filter((id) => valid.has(id));
+        if (filtered.length !== pl.trackIDs.length) { pl.trackIDs = filtered; changed = true; }
+      }
+      if (changed) savePlaylists();
+
+      // 현재 곡 복원
+      const cur = lsGet(KEYS.current);
+      if (cur && valid.has(cur)) state.currentTrackID = cur;
+      else if (state.recentTrackIDs[0] || state.activeQueueIDs[0]) state.currentTrackID = state.recentTrackIDs[0] || state.activeQueueIDs[0];
+
+      const ct = currentTrack();
+      if (ct) {
+        state.duration = ct.duration || 0;
+        loadABRegion(ct);
+        const entry = state.folderProgress[progressKey(ct)];
+        if (entry && entry.duration > 0 && (!entry.trackID || entry.trackID === ct.id)) {
+          state.currentTime = Math.min(entry.time || 0, ct.duration || entry.time || 0);
+        }
+      }
+    })();
+  }
+
+  async function loadAllArtworkURLs() {
+    const locals = state.tracks.filter((t) => t.kind === 'local' && t.hasArtwork && !artworkURLs.has(t.id));
+    await Promise.all(locals.map(async (t) => {
+      try {
+        const rec = await idbGet(t.id);
+        if (rec && rec.artwork) artworkURLs.set(t.id, URL.createObjectURL(rec.artwork));
+        else t.hasArtwork = false;
+      } catch (e) { /* ignore */ }
+    }));
+  }
+
+  /* ───────────────────────── 7. ID3v2 태그 파서 (제목/아티스트/앨범아트) ───────────────────────── */
+  function readU32(bytes, pos) {
+    return ((bytes[pos] << 24) >>> 0) + (bytes[pos + 1] << 16) + (bytes[pos + 2] << 8) + bytes[pos + 3];
+  }
+  function readU32Syncsafe(bytes, pos) {
+    return ((bytes[pos] & 0x7f) << 21) | ((bytes[pos + 1] & 0x7f) << 14) | ((bytes[pos + 2] & 0x7f) << 7) | (bytes[pos + 3] & 0x7f);
+  }
+  function asciiBytes(bytes, pos, len) {
+    let s = '';
+    for (let i = 0; i < len && pos + i < bytes.length; i++) s += String.fromCharCode(bytes[pos + i]);
+    return s;
+  }
+  function decodeWith(encoding, bytes) {
+    try {
+      if (typeof TextDecoder !== 'undefined') return new TextDecoder(encoding).decode(bytes);
+    } catch (e) { /* 아래 폴백 사용 */ }
+    try {
+      // TextDecoder가 없는 환경용 최소 폴백
+      if (encoding === 'utf-8' || encoding === 'utf8') {
+        let binary = '';
+        for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+        try { return decodeURIComponent(escape(binary)); } catch (e2) { return binary; }
+      }
+      if (encoding === 'utf-16le' || encoding === 'utf-16be') {
+        let s = '';
+        const le = encoding === 'utf-16le';
+        for (let i = 0; i + 1 < bytes.length; i += 2) {
+          const code = le ? (bytes[i] | (bytes[i + 1] << 8)) : ((bytes[i] << 8) | bytes[i + 1]);
+          if (code !== 0) s += String.fromCharCode(code);
+        }
+        return s;
+      }
+      let s = '';
+      for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+      return s;
+    } catch (e3) { return ''; }
+  }
+
+  /* Blob/File을 ArrayBuffer로 읽기 (구형 사파리 호환 FileReader 폴백) */
+  function readHeadBuffer(file) {
+    const slice = file.slice(0, Math.min(file.size || file.length || 0, 3 * 1024 * 1024));
+    if (slice && typeof slice.arrayBuffer === 'function') return slice.arrayBuffer();
+    return new Promise((resolve, reject) => {
+      try {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result);
+        reader.onerror = () => reject(reader.error || new Error('read failed'));
+        reader.readAsArrayBuffer(slice);
+      } catch (e) { reject(e); }
+    });
+  }
+  function decodeID3Text(frame) {
+    if (!frame || frame.length < 1) return '';
+    const enc = frame[0];
+    let data = frame.subarray(1);
+    let text = '';
+    if (enc === 0) text = decodeWith('iso-8859-1', data);
+    else if (enc === 3) text = decodeWith('utf-8', data);
+    else if (enc === 1) {
+      if (data.length >= 2 && data[0] === 0xff && data[1] === 0xfe) text = decodeWith('utf-16le', data.subarray(2));
+      else if (data.length >= 2 && data[0] === 0xfe && data[1] === 0xff) text = decodeWith('utf-16be', data.subarray(2));
+      else text = decodeWith('utf-16le', data);
+    } else if (enc === 2) text = decodeWith('utf-16be', data);
+    return String(text || '').replace(/\u0000+$/g, '').replace(/\u0000/g, ' ').trim();
+  }
+  function decodeAPIC(frame, isV22) {
+    try {
+      if (!frame || frame.length < 8) return null;
+      const enc = frame[0];
+      let pos = 1;
+      let mime = 'image/jpeg';
+      if (isV22) {
+        const fmt = asciiBytes(frame, pos, 3).toUpperCase();
+        pos += 3;
+        mime = fmt === 'PNG' ? 'image/png' : (fmt === 'JPG' ? 'image/jpeg' : 'image/' + fmt.toLowerCase());
+      } else {
+        let end = pos;
+        while (end < frame.length && frame[end] !== 0) end++;
+        mime = decodeWith('iso-8859-1', frame.subarray(pos, end)) || 'image/jpeg';
+        pos = end + 1;
+      }
+      if (pos >= frame.length) return null;
+      pos += 1; // picture type
+      // description (인코딩별 종료 문자)
+      if (enc === 1 || enc === 2) {
+        while (pos + 1 < frame.length && !(frame[pos] === 0 && frame[pos + 1] === 0)) pos += 2;
+        pos += 2;
+      } else {
+        while (pos < frame.length && frame[pos] !== 0) pos++;
+        pos += 1;
+      }
+      if (pos >= frame.length) return null;
+      let imageBytes = frame.subarray(pos);
+      // 앞쪽의 0 패딩 제거
+      let start = 0;
+      while (start < imageBytes.length && imageBytes[start] === 0) start++;
+      imageBytes = imageBytes.subarray(start);
+      if (imageBytes.length < 100) return null;
+      if (!/^image\//.test(mime)) mime = 'image/jpeg';
+      return new Blob([imageBytes], { type: mime });
+    } catch (e) { return null; }
+  }
+  function parseID3(buffer) {
+    try {
+      const bytes = new Uint8Array(buffer);
+      if (bytes.length < 10 || bytes[0] !== 0x49 || bytes[1] !== 0x44 || bytes[2] !== 0x33) return null;
+      const ver = bytes[3];
+      if (ver !== 2 && ver !== 3 && ver !== 4) return null;
+      const flags = bytes[5];
+      const size = ((bytes[6] & 0x7f) << 21) | ((bytes[7] & 0x7f) << 14) | ((bytes[8] & 0x7f) << 7) | (bytes[9] & 0x7f);
+      let pos = 10;
+      const end = Math.min(bytes.length, 10 + size);
+      if (flags & 0x40) { // 확장 헤더
+        if (ver === 4) pos += readU32Syncsafe(bytes, pos);
+        else pos += readU32(bytes, pos) + 4;
+      }
+      const out = { title: null, artist: null, album: null, picture: null };
+      const headerLen = ver === 2 ? 6 : 10;
+      let guard = 0;
+      while (pos + headerLen <= end && guard++ < 512) {
+        let id; let frameSize;
+        if (ver === 2) {
+          id = asciiBytes(bytes, pos, 3);
+          frameSize = (bytes[pos + 3] << 16) | (bytes[pos + 4] << 8) | bytes[pos + 5];
+          pos += 6;
+        } else {
+          id = asciiBytes(bytes, pos, 4);
+          if (!id || id.charCodeAt(0) === 0) break;
+          frameSize = ver === 4 ? readU32Syncsafe(bytes, pos + 4) : readU32(bytes, pos + 4);
+          pos += 10;
+        }
+        if (frameSize <= 0 || frameSize > end - pos || pos + frameSize > end) break;
+        const frame = bytes.subarray(pos, pos + frameSize);
+        pos += frameSize;
+        if (!/^[A-Z0-9]{3,4}$/.test(id)) continue;
+        if (id === 'TIT2' || id === 'TT2') { if (!out.title) out.title = decodeID3Text(frame); }
+        else if (id === 'TPE1' || id === 'TP1') { if (!out.artist) out.artist = decodeID3Text(frame); }
+        else if (id === 'TALB' || id === 'TAL') { if (!out.album) out.album = decodeID3Text(frame); }
+        else if ((id === 'APIC' || id === 'PIC') && !out.picture) { out.picture = decodeAPIC(frame, id === 'PIC'); }
+      }
+      return out;
+    } catch (e) { return null; }
+  }
+
+  function probeDuration(url) {
+    return new Promise((resolve) => {
+      let done = false;
+      const audio = new Audio();
+      audio.preload = 'metadata';
+      const finish = (v) => {
+        if (done) return; done = true;
+        clearTimeout(timer);
+        try { audio.removeAttribute('src'); audio.load(); } catch (e) { /* ignore */ }
+        resolve(v);
+      };
+      const timer = setTimeout(() => finish(0), 9000);
+      audio.addEventListener('loadedmetadata', () => {
+        const d = audio.duration;
+        finish(Number.isFinite(d) && d > 0 ? d : 0);
+      }, { once: true });
+      audio.addEventListener('error', () => finish(0), { once: true });
+      try { audio.src = url; } catch (e) { finish(0); }
+    });
+  }
+
+  /* ───────────────────────── 8. 재생 엔진 (로컬) ───────────────────────── */
+  let playRequestSeq = 0;
+  let tickerId = null;
+  let lastPosStateAt = 0;
+
+  function startTicker() {
+    if (tickerId) return;
+    tickerId = setInterval(tick, 250);
+  }
+  function stopTicker() {
+    if (tickerId) { clearInterval(tickerId); tickerId = null; }
+  }
+  function currentActualTime() {
+    if (state.ytActive) {
+      const p = yt.player;
+      if (p && yt.ready) { try { return Number(p.getCurrentTime()) || 0; } catch (e) { return state.currentTime; } }
+      return state.currentTime;
+    }
+    if (audioEl.src && state.audioReady) return Number(audioEl.currentTime) || 0;
+    return state.currentTime;
+  }
+
+  function tick() {
+    if (!state.isPlaying) { stopTicker(); return; }
+    if (state.ytActive) {
+      const p = yt.player;
+      if (!p || !yt.ready) return;
+      let ct = 0; let dur = 0;
+      try { ct = Number(p.getCurrentTime()) || 0; dur = Number(p.getDuration()) || 0; } catch (e) { return; }
+      // 버퍼링 상태로 멈춰 재생이 시작되지 않는 경우(자동재생 차단·임베드 거부 등) 안전하게 정지 상태로 되돌립니다.
+      if (yt.state === 3 && ct < 0.5 && !yt.stallHandled && Date.now() - (yt.playRequestedAt || yt.loadedAt || 0) > 9000) {
+        yt.stallHandled = true;
+        const cur = currentTrack();
+        if (cur) handleYtPlayFailure(cur, '유튜브가 재생을 시작하지 않아요. 네트워크를 확인하거나 YouTube에서 열어 주세요.');
+        return;
+      }
+      if (!state.dragging) state.currentTime = ct;
+      if (dur > 1 && Math.abs(dur - state.duration) > 0.05) {
+        state.duration = dur;
+        const t = currentTrack();
+        if (t) t.duration = dur;
+      }
+      if (ct > 1) state.ytResumeTime = ct;
+    } else {
+      if (!audioEl.src) return;
+      if (!state.dragging) state.currentTime = Number(audioEl.currentTime) || 0;
+      const d = audioEl.duration;
+      if (Number.isFinite(d) && d > 0 && Math.abs(d - state.duration) > 0.05) {
+        state.duration = d;
+        const t = currentTrack();
+        if (t) t.duration = d;
+      }
+    }
+    // A-B 구간 반복
+    if (state.abLoopEnabled && state.abStart != null && state.abEnd != null && state.abEnd > state.abStart + 0.1 && state.currentTime >= state.abEnd) {
+      seekTo(state.abStart);
+      state.currentTime = state.abStart;
+    }
+    persistProgress(false);
+    updateTimeUI();
+    if (Date.now() - lastPosStateAt > 900) {
+      lastPosStateAt = Date.now();
+      updateMediaSessionPosition();
+    }
+  }
+
+  function persistProgress(force) {
+    const t = currentTrack();
+    if (!t || !(state.duration > 0)) return;
+    const now = Date.now();
+    if (!force && now - state.lastProgressSave < 2000) return;
+    state.lastProgressSave = now;
+    const entry = {
+      time: Math.max(0, state.currentTime),
+      duration: state.duration,
+      updatedAt: new Date().toISOString(),
+      trackID: t.id
+    };
+    if (t.kind === 'yt') entry.videoID = t.videoID;
+    state.folderProgress[progressKey(t)] = entry;
+    saveProgress();
+  }
+
+  function getResumeTime(track) {
+    const entry = state.folderProgress[progressKey(track)];
+    if (!entry) return 0;
+    if (entry.duration > 0 && entry.time >= entry.duration - 2) return 0; // 끝 부분은 처음부터
+    if (track.kind === 'local' && entry.trackID && entry.trackID !== track.id) return 0; // 다른 곡에서 남은 폴더 진도는 이어붙이지 않음
+    const d = track.duration || state.duration || 0;
+    const t = Math.max(0, Number(entry.time) || 0);
+    return d > 0 ? Math.min(t, Math.max(0, d - 1)) : t;
+  }
+
+  function applyAudioRate() {
+    try {
+      audioEl.playbackRate = state.playbackRate;
+      audioEl.preservesPitch = true;
+      audioEl.webkitPreservesPitch = true;
+    } catch (e) { /* ignore */ }
+  }
+
+  function waitForAudioMeta(seq) {
+    return new Promise((resolve) => {
+      if (seq !== playRequestSeq) { resolve(false); return; }
+      if (audioEl.readyState >= 1) { resolve(true); return; }
+      let done = false;
+      const finish = () => {
+        if (done) return; done = true;
+        audioEl.removeEventListener('loadedmetadata', finish);
+        audioEl.removeEventListener('error', finish);
+        clearTimeout(timer);
+        resolve(seq === playRequestSeq);
+      };
+      const timer = setTimeout(finish, 1800);
+      audioEl.addEventListener('loadedmetadata', finish);
+      audioEl.addEventListener('error', finish);
+    });
+  }
+
+  function pauseLocalAudio() {
+    try { if (!audioEl.paused) audioEl.pause(); } catch (e) { /* ignore */ }
+  }
+
+  /**
+   * 트랙 재생 (v28 PlayerVM.play 이식)
+   * @param {string} trackID
+   * @param {string[]} queue
+   * @param {boolean} autoPlay
+   */
+  async function playTrack(trackID, queue, autoPlay) {
+    if (typeof autoPlay !== 'boolean') autoPlay = true;
+    persistProgress(true);
+    const track = trackByID(trackID);
+    if (!track) return;
+    const q = (queue && queue.length) ? queue.slice() : allQueueIDs();
+    state.activeQueueIDs = q;
+    const seq = ++playRequestSeq;
+
+    if (track.kind === 'yt') {
+      state.ytActive = true;
+      state.isPlaying = false;
+      stopTicker();
+      pauseLocalAudio();
+      state.currentTrackID = track.id;
+      const startSec = getResumeTime(track);
+      state.currentTime = startSec;
+      state.duration = track.duration || 0;
+      state.ytResumeTime = startSec;
+      recordRecent(track.id);
+      saveSessionState();
+      loadABRegion(track);
+      state.isPlaying = autoPlay;
+      state.ytWantedPlaying = autoPlay;
+      renderAll();
+      updateMediaSession();
+      loadYouTube(track.videoID, startSec, autoPlay);
+      if (autoPlay) { startTicker(); scheduleYtStartGuard(track.id); }
+      return;
+    }
+
+    // ── 로컬 트랙 ──
+    if (state.ytActive) {
+      state.ytActive = false;
+      state.ytWantedPlaying = false;
+      state.isPlaying = false;
+      ytPause();
+    }
+    state.isPlaying = false;
+    stopTicker();
+    state.currentTrackID = track.id;
+    state.currentTime = 0;
+    state.duration = track.duration || 0;
+    state.audioReady = false;
+    loadABRegion(track);
+    recordRecent(track.id);
+    saveSessionState();
+    renderAll();
+    updateMediaSession();
+
+    let rec = null;
+    try { rec = await idbGet(track.id); } catch (e) { rec = null; }
+    if (seq !== playRequestSeq) return;
+    if (!rec || !rec.blob) {
+      showToast('오디오 데이터를 찾을 수 없어요. 곡을 다시 추가해 주세요.');
+      return;
+    }
+    if (state.currentObjectURL) {
+      try { URL.revokeObjectURL(state.currentObjectURL); } catch (e) { /* ignore */ }
+      state.currentObjectURL = null;
+    }
+    const url = URL.createObjectURL(rec.blob);
+    state.currentObjectURL = url;
+    try {
+      audioEl.src = url;
+      audioEl.load();
+    } catch (e) { /* ignore */ }
+    state.audioReady = true;
+    await waitForAudioMeta(seq);
+    if (seq !== playRequestSeq) return;
+
+    const d = audioEl.duration;
+    if (Number.isFinite(d) && d > 0) {
+      state.duration = d;
+      if (Math.abs((track.duration || 0) - d) > 0.5) { track.duration = d; saveTracks(); }
+    }
+    applyAudioRate();
+    const resume = getResumeTime(track);
+    const maxStart = Math.max(0, (state.duration || 0) - 0.5);
+    const startPos = state.duration > 0 ? Math.min(resume, maxStart) : resume;
+    try { audioEl.currentTime = startPos; } catch (e) { /* ignore */ }
+    state.currentTime = startPos;
+
+    if (autoPlay) {
+      state.isPlaying = true;
+      startTicker();
+      renderAll();
+      try {
+        const p = audioEl.play();
+        if (p && typeof p.catch === 'function') {
+          p.catch((err) => {
+            if (seq !== playRequestSeq) return;
+            state.isPlaying = false;
+            stopTicker();
+            if (err && err.name === 'NotAllowedError') showToast('재생을 시작하려면 재생 버튼을 다시 눌러 주세요.');
+            renderAll();
+            updateMediaSession();
+          });
+        }
+      } catch (e) { /* ignore */ }
+    } else {
+      state.isPlaying = false;
+      renderAll();
+    }
+    updateMediaSession();
+  }
+
+  function togglePlay() {
+    if (state.ytActive) {
+      if (state.isPlaying) {
+        state.ytWantedPlaying = false;
+        state.isPlaying = false;
+        ytPause();
+        stopTicker();
+        persistProgress(true);
+        renderAll();
+        updateMediaSession();
+      } else {
+        const t = currentTrack();
+        if (!t || t.kind !== 'yt') return;
+        state.ytWantedPlaying = true;
+        state.isPlaying = true;
+        if (!yt.ready || !yt.player) {
+          loadYouTube(t.videoID, state.currentTime || state.ytResumeTime || 0, true);
+        } else {
+          ytSetRate(state.playbackRate);
+          ytPlay();
+        }
+        startTicker();
+        renderAll();
+        updateMediaSession();
+        scheduleYtStartGuard(t.id);
+      }
+      return;
+    }
+
+    const t = currentTrack();
+    if (!t) {
+      const first = state.activeQueueIDs[0] || (state.tracks[0] && state.tracks[0].id) || null;
+      if (first) playTrack(first, state.activeQueueIDs.length ? state.activeQueueIDs : allQueueIDs(), true);
+      return;
+    }
+    if (!audioEl.src || !state.audioReady) {
+      playTrack(t.id, state.activeQueueIDs.length ? state.activeQueueIDs : allQueueIDs(), true);
+      return;
+    }
+    if (!audioEl.paused && state.isPlaying) {
+      state.isPlaying = false;
+      pauseLocalAudio();
+      stopTicker();
+      persistProgress(true);
+      renderAll();
+      updateMediaSession();
+    } else {
+      applyAudioRate();
+      state.isPlaying = true;
+      startTicker();
+      renderAll();
+      try {
+        const p = audioEl.play();
+        if (p && typeof p.catch === 'function') p.catch(() => { state.isPlaying = false; stopTicker(); renderAll(); updateMediaSession(); });
+      } catch (e) { /* ignore */ }
+      updateMediaSession();
+    }
+  }
+
+  function handleEnded() {
+    state.isPlaying = false;
+    stopTicker();
+    persistProgress(true);
+    nextTrack(false);
+  }
+
+  function nextTrack(manual) {
+    if (typeof manual !== 'boolean') manual = true;
+    persistProgress(true);
+    const queue = state.activeQueueIDs.length ? state.activeQueueIDs : allQueueIDs();
+    if (!queue.length) return;
+    const cur = state.currentTrackID;
+    const i = queue.indexOf(cur);
+    if (i < 0) { playTrack(queue[0], queue, true); return; }
+    if (!manual && state.repeatMode === 'one') { playTrack(cur, queue, true); return; }
+    if (state.isShuffle && queue.length > 1) {
+      const pool = queue.filter((id) => id !== cur);
+      const pick = pool[Math.floor(Math.random() * pool.length)];
+      if (pick) { playTrack(pick, queue, true); return; }
+    }
+    if (i + 1 < queue.length) {
+      playTrack(queue[i + 1], queue, true);
+    } else if (state.repeatMode === 'all' || manual) {
+      playTrack(queue[0], queue, true);
+    } else {
+      // 반복 끔 + 목록 끝
+      state.isPlaying = false;
+      stopTicker();
+      if (state.ytActive) { state.ytWantedPlaying = false; ytPause(); } else pauseLocalAudio();
+      renderAll();
+      updateMediaSession();
+    }
+  }
+
+  function prevTrack() {
+    if (state.currentTime > 3) { seekTo(0); return; }
+    const queue = state.activeQueueIDs.length ? state.activeQueueIDs : allQueueIDs();
+    if (!queue.length) return;
+    const i = queue.indexOf(state.currentTrackID);
+    if (i < 0) { playTrack(queue[0], queue, true); return; }
+    const prevIdx = (i - 1 + queue.length) % queue.length;
+    playTrack(queue[prevIdx], queue, true);
+  }
+
+  function seekTo(t) {
+    const total = state.duration > 0 ? state.duration : 0;
+    let c = Number(t);
+    if (!Number.isFinite(c)) c = 0;
+    c = total > 0 ? clamp(c, 0, total) : Math.max(0, c);
+    if (state.ytActive) {
+      ytSeek(c);
+      state.currentTime = c;
+      persistProgress(true);
+      updateTimeUI();
+      updateMediaSessionPosition();
+      return;
+    }
+    if (audioEl.src && state.audioReady) {
+      try { audioEl.currentTime = c; } catch (e) { /* ignore */ }
+    }
+    state.currentTime = c;
+    persistProgress(true);
+    updateTimeUI();
+    updateMediaSessionPosition();
+  }
+  function seekBy(delta) { seekTo((state.dragging ? state.currentTime : currentActualTime()) + delta); }
+
+  function setPlaybackRate(rate) {
+    const clamped = Math.max(RATE_MIN, Math.min(RATE_MAX, Math.round((Number(rate) || 1) * 20) / 20));
+    state.playbackRate = clamped;
+    saveRate();
+    applyAudioRate();
+    if (state.ytActive) ytSetRate(clamped);
+    updateRateUI();
+    updateMiniTime();
+    updateMediaSession();
+  }
+
+  function recordRecent(id) {
+    state.recentTrackIDs = state.recentTrackIDs.filter((x) => x !== id);
+    state.recentTrackIDs.unshift(id);
+    if (state.recentTrackIDs.length > 1000) state.recentTrackIDs = state.recentTrackIDs.slice(0, 1000);
+  }
+
+  /* ───────── A-B 구간 반복 (v28 이식) ───────── */
+  function loadABRegion(track) {
+    const region = state.abRegions[abKey(track)];
+    if (region && typeof region.start === 'number' && typeof region.end === 'number') {
+      state.abStart = region.start;
+      state.abEnd = region.end;
+    } else {
+      state.abStart = null;
+      state.abEnd = null;
+    }
+    state.abLoopEnabled = false;
+  }
+  function saveABRegionForCurrentTrack() {
+    const t = currentTrack();
+    if (!t || state.abStart == null) return;
+    const end = state.abEnd == null ? state.abStart : state.abEnd;
+    state.abRegions[abKey(t)] = { start: state.abStart, end };
+    saveABRegions();
+  }
+  function markABPointA() {
+    if (!currentTrack()) return;
+    const now = Math.max(0, state.currentTime || 0);
+    state.abStart = now;
+    if (state.abEnd != null && state.abEnd <= now + 0.1) { state.abEnd = null; state.abLoopEnabled = false; }
+    saveABRegionForCurrentTrack();
+    renderNowPlaying();
+    updateTimeUI();
+  }
+  function markABPointB() {
+    if (!currentTrack()) return;
+    const now = Math.max(0, state.currentTime || 0);
+    const start = state.abStart != null ? state.abStart : 0;
+    if (now > start + 0.1) {
+      state.abStart = start;
+      state.abEnd = now;
+      state.abLoopEnabled = true;
+      seekTo(start);
+    } else {
+      state.abStart = now;
+      state.abEnd = Math.max(now + 0.5, start);
+      state.abLoopEnabled = true;
+    }
+    saveABRegionForCurrentTrack();
+    renderNowPlaying();
+    updateTimeUI();
+  }
+  function toggleABLoop() {
+    if (state.abLoopEnabled) {
+      state.abLoopEnabled = false;
+    } else if (state.abStart != null && state.abEnd != null && state.abEnd > state.abStart + 0.1) {
+      state.abLoopEnabled = true;
+      if (state.currentTime < state.abStart || state.currentTime > state.abEnd) seekTo(state.abStart);
+    } else {
+      markABPointA();
+    }
+    saveABRegionForCurrentTrack();
+    renderNowPlaying();
+    updateTimeUI();
+  }
+  function clearABLoop() {
+    state.abStart = null;
+    state.abEnd = null;
+    state.abLoopEnabled = false;
+    const t = currentTrack();
+    if (t) { delete state.abRegions[abKey(t)]; saveABRegions(); }
+    renderNowPlaying();
+    updateTimeUI();
+  }
+
+  /* ───────────────────────── 9. YouTube IFrame Player API ───────────────────────── */
+  const yt = {
+    scriptLoading: false,
+    apiReady: false,
+    player: null,
+    ready: false,
+    pendingLoad: null,
+    waiters: [],
+    state: -1,
+    hasPlayed: false,
+    loadedAt: 0,
+    playRequestedAt: 0,
+    stallHandled: false
+  };
+
+  function ensureYouTubeAPI() {
+    return new Promise((resolve) => {
+      if (window.YT && window.YT.Player) {
+        yt.apiReady = true;
+        if (!yt.player) createYTPlayer();
+        resolve();
+        return;
+      }
+      yt.waiters.push(resolve);
+      if (yt.scriptLoading) return;
+      yt.scriptLoading = true;
+      const prev = window.onYouTubeIframeAPIReady;
+      window.onYouTubeIframeAPIReady = function () {
+        try { if (typeof prev === 'function') prev(); } catch (e) { /* ignore */ }
+        yt.apiReady = true;
+        createYTPlayer();
+        const list = yt.waiters.splice(0);
+        list.forEach((fn) => { try { fn(); } catch (e) { /* ignore */ } });
+      };
+      const s = document.createElement('script');
+      s.src = 'https://www.youtube.com/iframe_api';
+      s.async = true;
+      s.onerror = () => {
+        yt.scriptLoading = false;
+        const list = yt.waiters.splice(0);
+        list.forEach((fn) => { try { fn(); } catch (e) { /* ignore */ } });
+        showToast('YouTube 플레이어를 불러오지 못했어요. 인터넷 연결을 확인해 주세요.');
+      };
+      document.head.appendChild(s);
+    });
+  }
+
+  function createYTPlayer() {
+    if (yt.player || !(window.YT && window.YT.Player)) return;
+    const vars = {
+      playsinline: 1,
+      controls: 0,
+      rel: 0,
+      enablejsapi: 1,
+      iv_load_policy: 3,
+      disablekb: 1,
+      fs: 0,
+      modestbranding: 1
+    };
+    if (location.protocol === 'http:' || location.protocol === 'https:') vars.origin = location.origin;
+    try {
+      yt.player = new window.YT.Player('ytPlayer', {
+        width: 320,
+        height: 180,
+        host: 'https://www.youtube-nocookie.com',
+        playerVars: vars,
+        events: { onReady: onYTReady, onStateChange: onYTStateChange, onError: onYTError }
+      });
+    } catch (e) {
+      showToast('YouTube 플레이어를 만들지 못했어요.');
+    }
+  }
+
+  function onYTReady() {
+    yt.ready = true;
+    state.ytPlayerPresent = true;
+    if (yt.pendingLoad) {
+      const pending = yt.pendingLoad;
+      yt.pendingLoad = null;
+      applyYTLoad(pending.videoID, pending.start, pending.autoPlay);
+    }
+  }
+
+  function applyYTLoad(videoID, start, autoPlay) {
+    const p = yt.player;
+    if (!p) return;
+    state.ytWantedPlaying = !!autoPlay;
+    yt.hasPlayed = false;
+    yt.stallHandled = false;
+    yt.playRequestedAt = Date.now();
+    yt.loadedAt = Date.now();
+    const startSec = Math.max(0, Number(start) || 0);
+    try {
+      if (autoPlay) {
+        p.loadVideoById({ videoId: videoID, startSeconds: startSec });
+        setTimeout(() => {
+          if (!state.ytActive || !state.ytWantedPlaying) return;
+          const cur = currentTrack();
+          if (!cur || cur.kind !== 'yt' || cur.videoID !== videoID) return;
+          try { p.setPlaybackRate(state.playbackRate); } catch (e) { /* ignore */ }
+          try { p.playVideo(); } catch (e) { /* ignore */ }
+        }, 400);
+      } else {
+        p.cueVideoById({ videoId: videoID, startSeconds: startSec });
+      }
+    } catch (e) { /* ignore */ }
+  }
+
+  function loadYouTube(videoID, startSec, autoPlay) {
+    ensureYouTubeAPI().then(() => {
+      if (!state.ytActive) return;
+      const cur = currentTrack();
+      if (!cur || cur.kind !== 'yt' || cur.videoID !== videoID) return; // 바뀐 요청은 무시
+      if (yt.ready && yt.player) applyYTLoad(videoID, startSec, autoPlay);
+      else yt.pendingLoad = { videoID, start: startSec, autoPlay };
+    });
+  }
+
+  function onYTStateChange(e) {
+    const ps = e && typeof e.data === 'number' ? e.data : -1;
+    yt.state = ps;
+    if (!state.ytActive) return;
+    if (ps === 1) { // 재생 중
+      yt.hasPlayed = true;
+      yt.playRequestedAt = 0;
+      state.isPlaying = true;
+      state.ytWantedPlaying = true;
+      startTicker();
+      syncYouTubeMeta();
+      renderAll();
+      updateMediaSession();
+    } else if (ps === 2) { // 일시정지
+      // 로드 직후의 일시적 상태 변화는 무시
+      if (!yt.hasPlayed && Date.now() - (yt.loadedAt || 0) < 1500) return;
+      if (state.isPlaying) {
+        state.isPlaying = false;
+        state.ytWantedPlaying = false;
+        stopTicker();
+        persistProgress(true);
+        renderAll();
+        updateMediaSession();
+      }
+    } else if (ps === 0) { // 종료
+      if (state.duration > 0) state.currentTime = state.duration;
+      handleEnded();
+    } else if (ps === 3) { // 버퍼링
+      if (state.isPlaying) startTicker();
+    }
+  }
+
+  function onYTError(e) {
+    const code = e && typeof e.data === 'number' ? e.data : 0;
+    state.isPlaying = false;
+    state.ytWantedPlaying = false;
+    stopTicker();
+    let msg;
+    if (code === 101 || code === 150 || code === 152) msg = `이 영상은 업로더가 외부 앱 재생(임베드)을 차단했습니다. (오류 ${code})\nYouTube 앱이나 Safari에서 열어 주세요.`;
+    else if (code === 100) msg = '영상을 찾을 수 없거나 삭제되었습니다. (오류 100)';
+    else if (code === 2) msg = '올바르지 않은 영상 주소입니다. (오류 2)';
+    else if (code === 5) msg = 'YouTube 플레이어를 재생할 수 없어요. (오류 5)';
+    else msg = `유튜브 재생 오류 (코드: ${code})`;
+    const t = currentTrack();
+    const buttons = [];
+    if (t && t.kind === 'yt') buttons.push({ label: 'YouTube에서 열기', value: 'open', kind: 'default' });
+    buttons.push({ label: '확인', value: 'ok', kind: 'primary' });
+    renderAll();
+    openModal({ title: '재생할 수 없어요', message: msg, buttons }).then((res) => {
+      if (res && res.value === 'open' && t && t.kind === 'yt') {
+        const url = `https://www.youtube.com/watch?v=${encodeURIComponent(t.videoID)}`;
+        const w = window.open(url, '_blank', 'noopener,noreferrer');
+        if (!w) location.href = url;
+      }
+    });
+  }
+
+  function syncYouTubeMeta() {
+    const p = yt.player;
+    const cur = currentTrack();
+    if (!p || !cur || cur.kind !== 'yt') return;
+    let changed = false;
+    let data = null;
+    try { if (p.getVideoData) data = p.getVideoData(); } catch (e) { data = null; }
+    if (data && data.video_id === cur.videoID) {
+      if (data.title && cur.title === `YouTube (${cur.videoID})`) { cur.title = data.title; changed = true; }
+      if (data.author && cur.artist === 'YouTube Audio') { cur.artist = data.author; changed = true; }
+    }
+    let dur = 0;
+    try { dur = Number(p.getDuration()) || 0; } catch (e) { dur = 0; }
+    if (dur > 1 && Math.abs((cur.duration || 0) - dur) > 1) { cur.duration = dur; state.duration = dur; changed = true; }
+    if (changed) { saveTracks(); renderAll(); updateMediaSession(); }
+  }
+
+  function ytPlay() { const p = yt.player; if (p && p.playVideo) { yt.playRequestedAt = Date.now(); yt.stallHandled = false; try { p.playVideo(); } catch (e) { /* ignore */ } } }
+  function ytPause() { const p = yt.player; if (p && p.pauseVideo) { try { p.pauseVideo(); } catch (e) { /* ignore */ } } }
+  function ytStop() { const p = yt.player; if (p && p.stopVideo) { try { p.stopVideo(); } catch (e) { /* ignore */ } } }
+  function ytSeek(sec) { const p = yt.player; if (p && p.seekTo) { try { p.seekTo(sec, true); } catch (e) { /* ignore */ } } }
+  function ytSetRate(r) { const p = yt.player; if (p && p.setPlaybackRate) { try { p.setPlaybackRate(r); } catch (e) { /* ignore */ } } }
+
+  let ytStartGuardTimer = null;
+  function openYouTubeExternal(videoID) {
+    const url = `https://www.youtube.com/watch?v=${encodeURIComponent(videoID)}`;
+    const w = window.open(url, '_blank', 'noopener,noreferrer');
+    if (!w) location.href = url;
+  }
+  function handleYtPlayFailure(cur, message) {
+    state.isPlaying = false;
+    state.ytWantedPlaying = false;
+    stopTicker();
+    renderAll();
+    updateMediaSession();
+    showToast(message, {
+      duration: 5200,
+      actionLabel: 'YouTube에서 열기',
+      onAction: () => { if (cur && cur.kind === 'yt') openYouTubeExternal(cur.videoID); }
+    });
+  }
+  /**
+   * YouTube는 자동재생 차단·임베드 거부 등을 onError 없이 조용히 멈춰 두기도 합니다.
+   * 재생을 요청했는데 일정 시간 안에 실제 재생(1)·버퍼링(3) 상태가 아니면 정직하게 일시정지로 되돌립니다.
+   */
+  function scheduleYtStartGuard(trackId) {
+    clearTimeout(ytStartGuardTimer);
+    ytStartGuardTimer = setTimeout(() => {
+      if (!state.ytActive || !state.isPlaying) return;
+      const cur = currentTrack();
+      if (!cur || cur.id !== trackId) return;
+      if (yt.state === 1 || yt.state === 3) return; // 정상 재생/버퍼링 중
+      handleYtPlayFailure(cur, '유튜브 재생을 시작하지 못했어요. 다시 재생을 눌러 보거나 YouTube에서 열어 주세요.');
+    }, 3500);
+  }
+
+  /* ───────────────────────── 10. Media Session ───────────────────────── */
+  function setupMediaSession() {
+    if (!('mediaSession' in navigator)) return;
+    const ms = navigator.mediaSession;
+    const set = (action, handler) => { try { ms.setActionHandler(action, handler); } catch (e) { /* 미지원 액션 */ } };
+    set('play', () => {
+      if (state.ytActive) {
+        const t = currentTrack();
+        if (!t) return;
+        state.ytWantedPlaying = true;
+        state.isPlaying = true;
+        if (!yt.ready || !yt.player) loadYouTube(t.videoID, state.currentTime || 0, true);
+        else { ytSetRate(state.playbackRate); ytPlay(); }
+        startTicker(); renderAll(); updateMediaSession();
+      } else if (!state.isPlaying) {
+        togglePlay();
+      }
+    });
+    set('pause', () => { if (state.isPlaying) togglePlay(); });
+    set('stop', () => { if (state.isPlaying) togglePlay(); persistProgress(true); });
+    set('previoustrack', () => prevTrack());
+    set('nexttrack', () => nextTrack(true));
+    set('seekbackward', (details) => seekBy(-((details && details.seekOffset) || SEEK_STEP)));
+    set('seekforward', (details) => seekBy((details && details.seekOffset) || SEEK_STEP));
+    set('seekto', (details) => { if (details && typeof details.seekTime === 'number') seekTo(details.seekTime); });
+  }
+
+  function updateMediaSession() {
+    if (!('mediaSession' in navigator)) return;
+    const ms = navigator.mediaSession;
+    const t = currentTrack();
+    if (!t) {
+      try { ms.metadata = null; ms.playbackState = 'none'; } catch (e) { /* ignore */ }
+      return;
+    }
+    try {
+      const art = trackArtURL(t);
+      const artwork = [];
+      if (art) artwork.push({ src: art, sizes: '480x360', type: 'image/jpeg' });
+      ms.metadata = new MediaMetadata({ title: t.title, artist: t.artist, album: t.folder, artwork });
+      ms.playbackState = state.isPlaying ? 'playing' : 'paused';
+    } catch (e) { /* ignore */ }
+    updateMediaSessionPosition();
+  }
+  function updateMediaSessionPosition() {
+    if (!('mediaSession' in navigator)) return;
+    const ms = navigator.mediaSession;
+    if (typeof ms.setPositionState !== 'function') return;
+    if (!(state.duration > 0)) return;
+    try {
+      ms.setPositionState({
+        duration: state.duration,
+        playbackRate: state.playbackRate,
+        position: clamp(state.currentTime, 0, state.duration)
+      });
+    } catch (e) { /* ignore */ }
+  }
+
+  /* ───────────────────────── 11. YouTube URL 파서 / oEmbed ───────────────────────── */
+  function extractYouTubeID(input) {
+    const s = String(input || '').trim();
+    if (!s) return null;
+    if (/^[A-Za-z0-9_-]{11}$/.test(s)) return s;
+    let url;
+    try { url = new URL(s); } catch (e) {
+      try { url = new URL('https://' + s); } catch (e2) { return null; }
+    }
+    const host = (url.hostname || '').toLowerCase();
+    if (host === 'youtu.be' || host.endsWith('.youtu.be')) {
+      const id = url.pathname.split('/').filter(Boolean)[0] || '';
+      return /^[A-Za-z0-9_-]{11}$/.test(id) ? id : null;
+    }
+    if (!(/(^|\.)youtube\.com$/.test(host) || /(^|\.)youtube-nocookie\.com$/.test(host))) return null;
+    const v = url.searchParams.get('v');
+    if (v && /^[A-Za-z0-9_-]{11}$/.test(v)) return v;
+    const parts = url.pathname.split('/').filter(Boolean);
+    for (const marker of ['shorts', 'embed', 'live', 'v']) {
+      const idx = parts.indexOf(marker);
+      if (idx >= 0 && parts[idx + 1] && /^[A-Za-z0-9_-]{11}$/.test(parts[idx + 1])) return parts[idx + 1];
+    }
+    return null;
+  }
+
+  async function fetchJSONWithTimeout(url, ms) {
+    const ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+    const timer = setTimeout(() => { try { if (ctrl) ctrl.abort(); } catch (e) { /* ignore */ } }, ms || 5000);
+    try {
+      const res = await fetch(url, { signal: ctrl ? ctrl.signal : undefined, credentials: 'omit', mode: 'cors' });
+      clearTimeout(timer);
+      if (!res.ok) return null;
+      return await res.json();
+    } catch (e) {
+      clearTimeout(timer);
+      return null;
+    }
+  }
+
+  async function fetchYouTubeMeta(videoID) {
+    const watch = `https://www.youtube.com/watch?v=${videoID}`;
+    const enc = encodeURIComponent(watch);
+    const endpoints = [
+      `https://www.youtube.com/oembed?url=${enc}&format=json`,
+      `https://noembed.com/embed?url=${enc}`
+    ];
+    for (const url of endpoints) {
+      const data = await fetchJSONWithTimeout(url, 5000);
+      if (data && data.title) {
+        return {
+          title: String(data.title),
+          author: data.author_name ? String(data.author_name) : '',
+          thumbnail: data.thumbnail_url ? String(data.thumbnail_url) : ''
+        };
+      }
+    }
+    return null;
+  }
+
+  /* ───────────────────────── 12. 플레이리스트 / 트랙 조작 ───────────────────────── */
+  function createPlaylist(name) {
+    const trimmed = String(name || '').trim();
+    if (!trimmed) return null;
+    const pl = defaultPlaylist(trimmed.slice(0, 60));
+    state.playlists.unshift(pl);
+    savePlaylists();
+    return pl;
+  }
+  function renamePlaylist(id, name) {
+    const pl = playlistByID(id);
+    const trimmed = String(name || '').trim();
+    if (!pl || !trimmed) return false;
+    pl.name = trimmed.slice(0, 60);
+    pl.updatedAt = new Date().toISOString();
+    savePlaylists();
+    return true;
+  }
+  function deletePlaylist(id) {
+    state.playlists = state.playlists.filter((p) => p.id !== id);
+    if (state.selectedPlaylistID === id) state.selectedPlaylistID = null;
+    savePlaylists();
+  }
+  function attachToPlaylist(trackID, playlistID, skipSave) {
+    const pl = playlistByID(playlistID);
+    if (!pl || !trackByID(trackID)) return false;
+    if (!pl.trackIDs.includes(trackID)) {
+      pl.trackIDs.push(trackID);
+      pl.updatedAt = new Date().toISOString();
+      if (!skipSave) savePlaylists();
+      return true;
+    }
+    return false;
+  }
+  function toggleTrackInPlaylist(trackID, playlistID) {
+    const pl = playlistByID(playlistID);
+    if (!pl) return;
+    const i = pl.trackIDs.indexOf(trackID);
+    if (i >= 0) pl.trackIDs.splice(i, 1);
+    else pl.trackIDs.push(trackID);
+    pl.updatedAt = new Date().toISOString();
+    savePlaylists();
+  }
+
+  function stopEverything() {
+    stopTicker();
+    state.isPlaying = false;
+    state.ytWantedPlaying = false;
+    if (state.ytActive) { state.ytActive = false; ytPause(); }
+    try { audioEl.pause(); audioEl.removeAttribute('src'); audioEl.load(); } catch (e) { /* ignore */ }
+    if (state.currentObjectURL) { try { URL.revokeObjectURL(state.currentObjectURL); } catch (e) { /* ignore */ } state.currentObjectURL = null; }
+    state.audioReady = false;
+    state.currentTrackID = null;
+    state.currentTime = 0;
+    state.duration = 0;
+    state.abStart = null;
+    state.abEnd = null;
+    state.abLoopEnabled = false;
+    saveSessionState();
+    updateMediaSession();
+  }
+
+  async function removeTrack(id) {
+    const t = trackByID(id);
+    if (!t) return;
+    const wasCurrent = state.currentTrackID === id;
+    const wasPlaying = state.isPlaying;
+    state.tracks = state.tracks.filter((x) => x.id !== id);
+    state.activeQueueIDs = state.activeQueueIDs.filter((x) => x !== id);
+    state.recentTrackIDs = state.recentTrackIDs.filter((x) => x !== id);
+    for (const pl of state.playlists) {
+      const i = pl.trackIDs.indexOf(id);
+      if (i >= 0) { pl.trackIDs.splice(i, 1); pl.updatedAt = new Date().toISOString(); }
+    }
+    delete state.abRegions[abKey(t)];
+    const pk = progressKey(t);
+    if (t.kind === 'yt') delete state.folderProgress[pk];
+    else if (state.folderProgress[pk] && state.folderProgress[pk].trackID === id) delete state.folderProgress[pk];
+    const url = artworkURLs.get(id);
+    if (url) { try { URL.revokeObjectURL(url); } catch (e) { /* ignore */ } artworkURLs.delete(id); }
+
+    savePlaylists(); saveTracks(); saveProgress(); saveABRegions(); saveSessionState();
+
+    if (wasCurrent) {
+      const nextID = state.activeQueueIDs[0] || (state.tracks[0] && state.tracks[0].id) || null;
+      if (nextID) playTrack(nextID, state.activeQueueIDs.length ? state.activeQueueIDs : allQueueIDs(), wasPlaying);
+      else stopEverything();
+    }
+    try { await idbDelete(id); } catch (e) { /* ignore */ }
+    renderAll();
+    showToast('삭제했어요.');
+  }
+
+  function nextRepeat(mode) { return REPEAT_ORDER[mode] || 'all'; }
+
+  /* ───────────────────────── 13. 로컬 파일 추가 ───────────────────────── */
+  async function addLocalFiles(fileList, targetPlaylistID) {
+    const files = Array.from(fileList || []).filter((f) => (f.type && f.type.indexOf('audio/') === 0) || AUDIO_EXT_RE.test(f.name));
+    if (!files.length) { showToast('추가할 수 있는 오디오 파일이 없어요.'); return; }
+    let added = 0; let skipped = 0;
+    const addedTracks = [];
+    for (const file of files) {
+      const dup = state.tracks.find((t) => t.kind === 'local' && t.fileName === file.name && (t.size == null || t.size === file.size));
+      if (dup) {
+        if (targetPlaylistID) attachToPlaylist(dup.id, targetPlaylistID);
+        skipped++;
+        continue;
+      }
+      const id = uuid();
+      let meta = null;
+      try {
+        const head = await readHeadBuffer(file);
+        meta = parseID3(head);
+      } catch (e) { meta = null; }
+      let dur = 0;
+      try {
+        const probeUrl = URL.createObjectURL(file);
+        dur = await probeDuration(probeUrl);
+        URL.revokeObjectURL(probeUrl);
+      } catch (e) { dur = 0; }
+      const fallbackTitle = titleFromFileName(file.name);
+      const title = (meta && meta.title && meta.title.trim()) ? meta.title.trim() : fallbackTitle;
+      const artist = (meta && meta.artist && meta.artist.trim()) ? meta.artist.trim() : 'MP3';
+      const artwork = (meta && meta.picture) ? meta.picture : null;
+      try {
+        await idbPut(id, { blob: file, artwork, addedAt: new Date().toISOString() });
+      } catch (err) {
+        showToast(`“${file.name}” 저장 중 문제가 생겼어요. 기기 저장공간을 확인해 주세요.`, { duration: 3600 });
+        continue;
+      }
+      if (artwork) {
+        try { artworkURLs.set(id, URL.createObjectURL(artwork)); } catch (e) { /* ignore */ }
+      }
+      const track = {
+        id,
+        kind: 'local',
+        fileName: file.name,
+        folder: DEFAULT_FOLDER,
+        title,
+        artist,
+        duration: Number.isFinite(dur) ? dur : 0,
+        hasArtwork: !!artwork,
+        addedAt: new Date().toISOString(),
+        size: file.size
+      };
+      state.tracks.push(track);
+      state.activeQueueIDs.push(id);
+      if (targetPlaylistID) attachToPlaylist(id, targetPlaylistID, true);
+      addedTracks.push(track);
+      added++;
+    }
+    if (added > 0) {
+      saveLastUpdated();
+      saveTracks(); savePlaylists(); saveSessionState();
+      requestPersistentStorage();
+      if (state.currentTrackID == null && addedTracks[0]) {
+        playTrack(addedTracks[0].id, state.activeQueueIDs, false);
+      } else {
+        renderAll();
+      }
+      showToast(skipped > 0 ? `${added}곡 추가 (이미 있던 ${skipped}곡은 건너뜀)` : `${added}곡을 추가했습니다.`);
+    } else if (skipped > 0) {
+      renderAll();
+      showToast(targetPlaylistID ? '이미 보관함에 있는 곡이라 플레이리스트에 담았어요.' : '이미 보관함에 있는 곡이에요.');
+    }
+  }
+
+  function requestPersistentStorage() {
+    try {
+      if (navigator.storage && typeof navigator.storage.persist === 'function') {
+        navigator.storage.persist().catch(() => {});
+      }
+    } catch (e) { /* ignore */ }
+  }
+
+  /* ───────────────────────── 14. YouTube 트랙 추가 ───────────────────────── */
+  async function addYouTubeTrack(input, targetPlaylistID) {
+    const videoID = extractYouTubeID(input);
+    if (!videoID) {
+      await openModal({
+        title: '잘못된 유튜브 링크',
+        message: '올바른 YouTube 링크(youtube.com, youtu.be, shorts 등)를 입력해 주세요.',
+        buttons: [{ label: '확인', value: 'ok', kind: 'primary' }]
+      });
+      return false;
+    }
+    const existing = state.tracks.find((t) => t.kind === 'yt' && t.videoID === videoID);
+    if (existing) {
+      if (targetPlaylistID) { attachToPlaylist(existing.id, targetPlaylistID); savePlaylists(); }
+      playTrack(existing.id, state.activeQueueIDs.length ? state.activeQueueIDs : allQueueIDs(), true);
+      showToast('이미 추가된 영상이라 바로 재생했어요.');
+      return true;
+    }
+    const id = uuid();
+    const track = {
+      id,
+      kind: 'yt',
+      videoID,
+      folder: YT_FOLDER,
+      title: `YouTube (${videoID})`,
+      artist: 'YouTube Audio',
+      duration: 0,
+      hasArtwork: false,
+      addedAt: new Date().toISOString()
+    };
+    state.tracks.push(track);
+    state.activeQueueIDs.push(id);
+    if (targetPlaylistID) attachToPlaylist(id, targetPlaylistID);
+    saveLastUpdated();
+    saveTracks(); savePlaylists(); saveSessionState();
+    playTrack(id, state.activeQueueIDs, true);
+
+    // 제목/아티스트 보강 (oEmbed → 실패 시 플레이어 메타데이터가 채움)
+    fetchYouTubeMeta(videoID).then((meta) => {
+      if (!meta) return;
+      const t = trackByID(id);
+      if (!t) return;
+      let changed = false;
+      if (meta.title && t.title === `YouTube (${videoID})`) { t.title = meta.title; changed = true; }
+      if (meta.author && t.artist === 'YouTube Audio') { t.artist = meta.author; changed = true; }
+      if (changed) { saveTracks(); renderAll(); updateMediaSession(); }
+    });
+    return true;
+  }
+
+  /* ───────────────────────── 15. 렌더링: 공통 조각 ───────────────────────── */
+  function imgTag(url) {
+    return `<img src="${esc(url)}" alt="" decoding="async" onerror="this.remove()">`;
+  }
+  function collageInner(list) {
+    if (list.length >= 4) return list.slice(0, 4).map(imgTag).join('');
+    if (list.length > 0) return imgTag(list[0]);
+    return `<div class="collage-placeholder">${icon('note')}</div>`;
+  }
+  function collageHTML(urls, sizeClass) {
+    const list = (urls || []).filter(Boolean).slice(0, 4);
+    return `<div class="collage collage-${sizeClass}${list.length >= 4 ? ' collage--grid' : ''}">${collageInner(list)}</div>`;
+  }
+  function setCollage(el, urls) {
+    if (!el) return;
+    const list = (urls || []).filter(Boolean).slice(0, 4);
+    el.classList.toggle('collage--grid', list.length >= 4);
+    el.innerHTML = collageInner(list);
+  }
+
+  function trackRowHTML(t, playlistID) {
+    if (!t) return '';
+    const isCurrent = state.currentTrackID === t.id;
+    const total = Math.max(isCurrent && state.duration > 0 ? state.duration : (t.duration || 0), 1);
+    const progress = isCurrent ? clamp(state.currentTime / total, 0, 1) : 0;
+    const art = trackArtURL(t);
+    const showWave = isCurrent && state.isPlaying;
+    return `<div class="track-row${isCurrent ? ' is-current' : ''}" data-track-id="${esc(t.id)}" role="button" tabindex="0" aria-label="${esc(t.title)} 재생">
+      <div class="track-main">
+        ${showWave ? `<span class="track-wave">${icon('waveform')}</span>` : ''}
+        ${collageHTML(art ? [art] : [], 'sm')}
+        <div class="track-text">
+          <div class="track-title">${esc(t.title)}</div>
+          <div class="track-sub">${esc(t.artist)} · ${esc(t.folder)}</div>
+        </div>
+        <span class="track-time">${isCurrent ? `${fmt(state.currentTime)} / ${fmt(total)}` : fmt(t.duration)}</span>
+        <button class="icon-btn track-more" type="button" data-action="trackMenu" data-id="${esc(t.id)}" data-playlist-id="${playlistID ? esc(playlistID) : ''}" aria-label="곡 메뉴">${icon('more')}</button>
+      </div>
+      ${isCurrent ? `<div class="track-progress"><span style="width:${(progress * 100).toFixed(2)}%"></span></div>` : ''}
+    </div>`;
+  }
+  function rowsHTML(ids, playlistID) {
+    if (!ids || !ids.length) return '';
+    let out = '';
+    for (const id of ids) {
+      const t = trackByID(id);
+      if (t) out += trackRowHTML(t, playlistID);
+    }
+    return out;
+  }
+
+  function emptyLibraryHTML() {
+    return `<div class="empty-state">
+      <div class="empty-icon">${icon('library')}</div>
+      <p class="empty-title">아직 음악이 없어요</p>
+      <p class="empty-desc">기기에 있는 MP3 파일을 넣거나 YouTube 링크를 추가해 보세요. 추가한 곡은 이 기기에 저장되어 앱을 다시 열어도 그대로 남아 있습니다.</p>
+      <div class="empty-actions">
+        <button class="btn btn--primary btn--capsule" type="button" data-action="pickFiles">MP3 파일 추가</button>
+        <button class="btn btn--ghost btn--capsule" type="button" data-action="openYoutube">유튜브 오디오</button>
+      </div>
+    </div>`;
+  }
+
+  /* ───────────────────────── 16. 렌더링: 상단바 / 배너 / 탭 ───────────────────────── */
+  function renderBanner() {
+    const banner = $('#installBanner');
+    if (!banner) return;
+    const dismissed = lsGet(KEYS.bannerDismissed) === '1';
+    const show = !isStandalone() && !dismissed;
+    banner.hidden = !show;
+    document.body.classList.toggle('has-banner', show);
+  }
+
+  function renderTopbar() {
+    const tab = state.tab;
+    const pl = (tab === 'playlists' && state.selectedPlaylistID) ? playlistByID(state.selectedPlaylistID) : null;
+    const back = $('#backBtn');
+    const title = $('#topbarTitle');
+    const newBtn = $('#newPlaylistBtn');
+    if (pl) {
+      back.hidden = false;
+      title.textContent = pl.name;
+      newBtn.hidden = true;
+    } else {
+      back.hidden = true;
+      title.textContent = TAB_LABELS[tab] || 'MP3Player';
+      newBtn.hidden = tab !== 'playlists';
+    }
+    $$('.tab-btn').forEach((b) => b.setAttribute('aria-current', String(b.dataset.tab === tab)));
+  }
+
+  /* ───────────────────────── 17. 렌더링: 메인 뷰 ───────────────────────── */
+  function setActionRow(prefix, queueIDs, playlistID) {
+    const cur = currentTrack();
+    const isThisQueue = !!(cur && arraysEqual(state.activeQueueIDs, queueIDs));
+    const playingThis = isThisQueue && state.isPlaying;
+    const playIcon = $('#' + prefix + 'PlayIcon');
+    if (playIcon) playIcon.setAttribute('href', playingThis ? '#i-pause' : '#i-play');
+    const playLabel = $('#' + prefix + 'PlayLabel');
+    if (playLabel) playLabel.textContent = playingThis ? '일시정지' : '재생';
+    const shuf = $('#' + prefix + 'Shuffle');
+    if (shuf) {
+      shuf.setAttribute('aria-pressed', String(state.isShuffle));
+      shuf.classList.toggle('is-active', state.isShuffle);
+    }
+    const rep = $('#' + prefix + 'Repeat');
+    if (rep) {
+      const on = state.repeatMode !== 'off';
+      rep.setAttribute('aria-pressed', String(on));
+      rep.classList.toggle('is-active', on);
+      rep.classList.toggle('is-dim', !on);
+      rep.setAttribute('aria-label', '반복 모드: ' + REPEAT_LABEL[state.repeatMode]);
+    }
+    const repIcon = $('#' + prefix + 'RepeatIcon');
+    if (repIcon) repIcon.setAttribute('href', state.repeatMode === 'one' ? '#i-repeat-one' : '#i-repeat');
+  }
+
+  function renderMain() {
+    const tab = state.tab;
+    let detailPl = (tab === 'playlists' && state.selectedPlaylistID) ? playlistByID(state.selectedPlaylistID) : null;
+    if (tab === 'playlists' && state.selectedPlaylistID && !detailPl) {
+      state.selectedPlaylistID = null;
+      detailPl = null;
+    }
+    const isCollection = (tab === 'home' || tab === 'library' || tab === 'search');
+    $('#collectionView').hidden = !isCollection;
+    $('#playlistsView').hidden = !(tab === 'playlists' && !detailPl);
+    $('#detailView').hidden = !(tab === 'playlists' && !!detailPl);
+
+    if (isCollection) renderCollectionView(tab);
+    else if (tab === 'playlists' && !detailPl) renderPlaylistsView();
+    else if (detailPl) renderDetailView(detailPl);
+  }
+
+  function renderCollectionView(tab) {
+    const cur = currentTrack();
+    const isSearch = tab === 'search';
+    const list = isSearch ? filteredTracks() : state.tracks;
+    const queueIDs = list.map((t) => t.id);
+
+    const headerArts = cur
+      ? (trackArtURL(cur) ? [trackArtURL(cur)] : [])
+      : list.map((t) => trackArtURL(t)).filter(Boolean).slice(0, 4);
+    setCollage($('#cvCollage'), headerArts);
+
+    $('#cvTitle').textContent = cur ? cur.title : (TAB_LABELS[tab] || '보관함');
+    const sub = $('#cvSubtitle');
+    if (cur) { sub.hidden = false; sub.textContent = `${cur.artist} · ${cur.folder}`; }
+    else { sub.hidden = true; sub.textContent = ''; }
+
+    const meta = $('#cvMeta');
+    if (isSearch) {
+      meta.textContent = state.searchText.trim() ? `${list.length}곡 찾음` : `전체 ${state.tracks.length}곡`;
+    } else if (list.length === 0) {
+      meta.textContent = 'MP3 파일을 추가하세요';
+    } else {
+      meta.textContent = `${list.length}곡 · ${relLabel(state.lastUpdated)}`;
+    }
+
+    setActionRow('cv', queueIDs, null);
+
+    const showHome = tab === 'home' && state.tracks.length > 0;
+    $('#cvHome').hidden = !showHome;
+    if (showHome) { renderRecent(); renderFolders(); }
+
+    const sw = $('#cvSearchWrap');
+    sw.hidden = !isSearch;
+    if (isSearch) {
+      const inp = $('#searchInput');
+      if (document.activeElement !== inp && inp.value !== state.searchText) inp.value = state.searchText;
+    }
+
+    const trackEl = $('#cvTracks');
+    trackEl.dataset.queue = 'cv';
+    if (state.tracks.length === 0) {
+      trackEl.innerHTML = emptyLibraryHTML();
+    } else if (isSearch && !state.searchText.trim()) {
+      trackEl.innerHTML = `<p class="empty-note" style="text-align:center;padding:28px 16px;">검색어를 입력하면 곡, 아티스트, 폴더에서 바로 찾아요.</p>`;
+    } else if (list.length === 0) {
+      trackEl.innerHTML = `<p class="empty-note" style="text-align:center;padding:28px 16px;">“${esc(state.searchText.trim())}”에 맞는 곡이 없어요.</p>`;
+    } else {
+      trackEl.innerHTML = rowsHTML(queueIDs, null);
+    }
+  }
+
+  function renderRecent() {
+    const el = $('#recentList');
+    el.dataset.queue = 'recent';
+    const ids = state.recentTrackIDs.slice(0, state.recentLimit);
+    el.innerHTML = rowsHTML(ids, null);
+    $('#recentEmpty').hidden = state.recentTrackIDs.length > 0;
+    const more = $('#recentMoreBtn');
+    const remaining = state.recentTrackIDs.length - ids.length;
+    more.hidden = remaining <= 0;
+    more.textContent = `더 보기 (${remaining}곡 남음)`;
+  }
+
+  function getFolderSummaries() {
+    const localTracks = state.tracks.filter((t) => t.kind === 'local');
+    const counts = new Map();
+    for (const t of localTracks) counts.set(t.folder, (counts.get(t.folder) || 0) + 1);
+    const out = [];
+    for (const [folder, count] of counts.entries()) {
+      out.push({ folder, count, entry: state.folderProgress[folder] || null, icon: 'folder' });
+    }
+    out.sort((a, b) => a.folder.localeCompare(b.folder, 'ko'));
+    const ytTracks = state.tracks.filter((t) => t.kind === 'yt');
+    if (ytTracks.length) {
+      let latest = null;
+      for (const t of ytTracks) {
+        const e = state.folderProgress[`${YT_FOLDER}/${t.videoID}`];
+        if (e && (!latest || String(e.updatedAt || '') > String(latest.updatedAt || ''))) latest = e;
+      }
+      out.push({ folder: YT_FOLDER, count: ytTracks.length, entry: latest, icon: 'youtube' });
+    }
+    return out;
+  }
+
+  function renderFolders() {
+    const list = getFolderSummaries();
+    const el = $('#folderList');
+    $('#folderEmpty').hidden = list.length > 0;
+    el.innerHTML = list.map((s) => {
+      const e = s.entry;
+      const hasProg = !!(e && e.duration > 0);
+      const sub = hasProg ? `${s.count}곡 · ${fmt(e.time)} / ${fmt(e.duration)}` : `${s.count}곡 · 진도 기록 없음`;
+      return `<div class="folder-card">
+        <span class="folder-card-icon">${icon(s.icon)}</span>
+        <div class="folder-card-info">
+          <div class="folder-name">${esc(s.folder)}</div>
+          <div class="folder-sub">${esc(sub)}</div>
+        </div>
+        <button class="resume-btn" type="button" data-action="resumeFolder" data-folder="${esc(s.folder)}">이어듣기</button>
+      </div>`;
+    }).join('');
+  }
+
+  function resumeFolder(folder) {
+    let ids = [];
+    let startID = null;
+    if (folder === YT_FOLDER) {
+      const ytTracks = state.tracks.filter((t) => t.kind === 'yt');
+      ids = ytTracks.map((t) => t.id);
+      const entries = Object.entries(state.folderProgress)
+        .filter(([k]) => k.indexOf(YT_FOLDER + '/') === 0)
+        .sort((a, b) => String(b[1] && b[1].updatedAt || '').localeCompare(String(a[1] && a[1].updatedAt || '')));
+      if (entries.length) {
+        const key = entries[0][0];
+        const e = entries[0][1] || {};
+        const vid = key.slice(YT_FOLDER.length + 1);
+        const match = (e.trackID && ytTracks.find((t) => t.id === e.trackID)) || ytTracks.find((t) => t.videoID === vid);
+        if (match) startID = match.id;
+      }
+      if (!startID) startID = ids[0] || null;
+    } else {
+      const folderTracks = state.tracks.filter((t) => t.kind === 'local' && t.folder === folder);
+      ids = folderTracks.map((t) => t.id);
+      const entry = state.folderProgress[folder];
+      const match = entry && entry.trackID ? folderTracks.find((t) => t.id === entry.trackID) : null;
+      startID = (match || folderTracks[0] || {}).id || null;
+    }
+    if (!startID) return;
+    playTrack(startID, ids, true);
+    showToast(`“${folder}” 이어듣기`);
+  }
+
+  function renderPlaylistsView() {
+    const listEl = $('#playlistList');
+    const emptyEl = $('#playlistEmpty');
+    if (!state.playlists.length) {
+      listEl.innerHTML = '';
+      emptyEl.hidden = false;
+      return;
+    }
+    emptyEl.hidden = true;
+    listEl.innerHTML = state.playlists.map((pl) => {
+      const arts = pl.trackIDs.map((id) => trackByID(id)).filter(Boolean).map((t) => trackArtURL(t)).filter(Boolean).slice(0, 4);
+      return `<div class="playlist-row" data-playlist-id="${esc(pl.id)}" role="button" tabindex="0" aria-label="${esc(pl.name)} 열기">
+        ${collageHTML(arts, 'md')}
+        <div class="playlist-info">
+          <div class="playlist-name">${esc(pl.name)}</div>
+          <div class="playlist-count">${pl.trackIDs.length}곡 · ${esc(relLabel(pl.updatedAt))}</div>
+        </div>
+        <button class="icon-btn" type="button" data-action="renamePlaylist" data-id="${esc(pl.id)}" aria-label="${esc(pl.name)} 이름 변경">${icon('pencil')}</button>
+        <button class="icon-btn" type="button" data-action="deletePlaylist" data-id="${esc(pl.id)}" aria-label="${esc(pl.name)} 삭제">${icon('trash')}</button>
+      </div>`;
+    }).join('');
+  }
+
+  function renderDetailView(pl) {
+    $('#pdTitle').textContent = pl.name;
+    $('#pdMeta').textContent = pl.trackIDs.length === 0 ? '이 목록이 비어 있어요' : `${pl.trackIDs.length}곡 · ${relLabel(pl.updatedAt)}`;
+    const cur = currentTrack();
+    const plArts = pl.trackIDs.map((id) => trackByID(id)).filter(Boolean).map((t) => trackArtURL(t)).filter(Boolean).slice(0, 4);
+    const headerArts = (cur && trackArtURL(cur)) ? [trackArtURL(cur)] : plArts;
+    setCollage($('#pdCollage'), headerArts);
+    setActionRow('pd', pl.trackIDs.slice(), pl.id);
+    const trackEl = $('#pdTracks');
+    trackEl.dataset.queue = 'pd';
+    if (!pl.trackIDs.length) {
+      trackEl.innerHTML = `<div class="empty-state">
+        <div class="empty-icon">${icon('note')}</div>
+        <p class="empty-title">이 목록에 곡이 없어요</p>
+        <p class="empty-desc">보관함에서 곡 오른쪽 ⋯ 메뉴의 “플레이리스트에 담기”로 곡을 넣어 보세요.</p>
+      </div>`;
+    } else {
+      trackEl.innerHTML = rowsHTML(pl.trackIDs, pl.id);
+    }
+  }
+
+  /* ───────────────────────── 18. 렌더링: 미니 플레이어 / 지금 재생 중 ───────────────────────── */
+  function renderMiniPlayer() {
+    const mini = $('#miniPlayer');
+    const t = currentTrack();
+    if (!t) { mini.hidden = true; return; }
+    mini.hidden = false;
+    const art = trackArtURL(t);
+    setCollage($('#miniCover'), art ? [art] : []);
+    $('#miniTitle').textContent = t.title;
+    $('#miniPlayIcon').setAttribute('href', state.isPlaying ? '#i-pause' : '#i-play');
+    $('#miniPlay').setAttribute('aria-label', state.isPlaying ? '일시정지' : '재생');
+    updateMiniTime();
+  }
+  function updateMiniTime() {
+    const t = currentTrack();
+    if (!t) return;
+    const sub = $('#miniSub');
+    if (sub) sub.textContent = `${t.artist} · ${fmt(state.currentTime)} / ${fmt(state.duration)} · ${fmtRate(state.playbackRate)}`;
+    const total = Math.max(state.duration, 1);
+    const bar = $('#miniProgress');
+    if (bar) bar.style.width = `${(clamp(state.currentTime / total, 0, 1) * 100).toFixed(2)}%`;
+  }
+
+  function renderRateChips() {
+    const np = $('#npRates');
+    if (np) {
+      np.innerHTML = NP_RATES.map((r) => `<button class="rate-chip${Math.abs(state.playbackRate - r) < 0.01 ? ' is-selected' : ''}" type="button" data-np-rate="${r}" aria-pressed="${Math.abs(state.playbackRate - r) < 0.01}">${fmtRate(r)}</button>`).join('');
+    }
+    const sc = $('#rateChips');
+    if (sc) {
+      sc.innerHTML = QUICK_RATES.map((r) => `<button class="rate-chip${Math.abs(state.playbackRate - r) < 0.01 ? ' is-selected' : ''}" type="button" data-rate="${r}">${fmtRate(r)}</button>`).join('');
+    }
+    const range = $('#rateRange');
+    if (range && document.activeElement !== range) range.value = String(state.playbackRate);
+    const out = $('#rateOut');
+    if (out) out.textContent = fmtRate(state.playbackRate);
+  }
+  function updateRateUI() {
+    $$('#npRates [data-np-rate], #rateChips [data-rate]').forEach((b) => {
+      const r = parseFloat(b.dataset.npRate || b.dataset.rate);
+      const sel = Math.abs(state.playbackRate - r) < 0.01;
+      b.classList.toggle('is-selected', sel);
+      if (b.dataset.npRate) b.setAttribute('aria-pressed', String(sel));
+    });
+    const range = $('#rateRange');
+    if (range) range.value = String(state.playbackRate);
+    const out = $('#rateOut');
+    if (out) out.textContent = fmtRate(state.playbackRate);
+  }
+
+  function renderNowPlaying() {
+    const t = currentTrack();
+    const npTitle = $('#npTitle');
+    if (npTitle) npTitle.textContent = t ? t.title : '재생 중 아님';
+    const npArtist = $('#npArtist');
+    if (npArtist) npArtist.textContent = t ? `${t.artist} · ${t.folder}` : '';
+    const npCover = $('#npCover');
+    if (npCover) {
+      const art = t ? trackArtURL(t) : null;
+      setCollage(npCover, art ? [art] : []);
+    }
+    // YouTube 영상 보기 버튼
+    const vbtn = $('#npVideoBtn');
+    const spacer = $('#npHeaderSpacer');
+    if (vbtn) {
+      const canVideo = !!(t && t.kind === 'yt' && state.ytActive && state.ytPlayerPresent);
+      vbtn.hidden = !canVideo;
+      if (spacer) spacer.hidden = canVideo;
+      if (!canVideo && state.ytVideoOn) setYtVideoOn(false);
+      else {
+        vbtn.setAttribute('aria-pressed', String(state.ytVideoOn));
+        const lbl = $('#npVideoLabel');
+        if (lbl) lbl.textContent = state.ytVideoOn ? '영상 숨기기' : '영상 보기';
+      }
+    }
+    // 재생 버튼
+    const playIcon = $('#npPlayIcon');
+    if (playIcon) playIcon.setAttribute('href', state.isPlaying ? '#i-pause' : '#i-play');
+    const npPlay = $('#npPlay');
+    if (npPlay) npPlay.setAttribute('aria-label', state.isPlaying ? '일시정지' : '재생');
+
+    // A-B 버튼
+    const btnA = $('#npBtnA'); const btnB = $('#npBtnB'); const btnAB = $('#npBtnAB');
+    if (btnA) btnA.classList.toggle('is-active', state.abStart != null && state.abEnd == null);
+    if (btnB) btnB.classList.toggle('is-active', state.abEnd != null);
+    if (btnAB) btnAB.setAttribute('aria-pressed', String(state.abLoopEnabled));
+    const status = $('#npABStatus');
+    if (status) {
+      status.classList.remove('is-a', 'is-loop');
+      if (state.abStart != null && state.abEnd != null) {
+        status.textContent = `구간: ${fmt(state.abStart)} ~ ${fmt(state.abEnd)}${state.abLoopEnabled ? ' · 반복 중' : ''}`;
+        if (state.abLoopEnabled) status.classList.add('is-loop');
+      } else if (state.abStart != null) {
+        status.textContent = `A 지점: ${fmt(state.abStart)} · B를 지정하세요`;
+        status.classList.add('is-a');
+      } else {
+        status.textContent = '';
+      }
+    }
+
+    renderRateChips();
+
+    const shuf = $('#npShuffle');
+    if (shuf) {
+      shuf.setAttribute('aria-pressed', String(state.isShuffle));
+      const lbl = $('#npShuffleLabel');
+      if (lbl) lbl.textContent = state.isShuffle ? '셔플 켜짐' : '셔플 꺼짐';
+    }
+    const rep = $('#npRepeat');
+    if (rep) {
+      const on = state.repeatMode !== 'off';
+      rep.setAttribute('aria-pressed', String(on));
+      const lbl = $('#npRepeatLabel');
+      if (lbl) lbl.textContent = REPEAT_LABEL[state.repeatMode];
+      const repIcon = $('#npRepeatIcon');
+      if (repIcon) repIcon.setAttribute('href', state.repeatMode === 'one' ? '#i-repeat-one' : '#i-repeat');
+    }
+  }
+
+  function updateTimelineUI() {
+    const total = state.duration > 0 ? state.duration : 0;
+    const ratio = total > 0 ? clamp(state.currentTime / total, 0, 1) : 0;
+    const pct = (ratio * 100).toFixed(2) + '%';
+    const fill = $('#npFill'); const thumb = $('#npThumb');
+    if (fill) fill.style.width = pct;
+    if (thumb) thumb.style.left = pct;
+
+    const a = state.abStart; const b = state.abEnd;
+    const pinA = $('#npPinA'); const pinB = $('#npPinB'); const band = $('#npABBand');
+    if (pinA) {
+      if (a != null && total > 0) { pinA.hidden = false; pinA.style.left = (clamp(a / total, 0, 1) * 100).toFixed(2) + '%'; }
+      else pinA.hidden = true;
+    }
+    if (pinB) {
+      if (b != null && total > 0) { pinB.hidden = false; pinB.style.left = (clamp(b / total, 0, 1) * 100).toFixed(2) + '%'; }
+      else pinB.hidden = true;
+    }
+    if (band) {
+      if (a != null && b != null && b > a && total > 0) {
+        band.style.opacity = '1';
+        band.style.left = (clamp(a / total, 0, 1) * 100).toFixed(2) + '%';
+        band.style.width = (clamp((b - a) / total, 0, 1) * 100).toFixed(2) + '%';
+      } else {
+        band.style.opacity = '0';
+      }
+    }
+    const tc = $('#npTimeCur'); if (tc) tc.textContent = fmt(state.currentTime);
+    const tt = $('#npTimeTotal'); if (tt) tt.textContent = fmt(total);
+    const ta = $('#npTimeA');
+    if (ta) { if (a != null) { ta.hidden = false; ta.textContent = `A ${fmt(a)}`; } else ta.hidden = true; }
+    const tb = $('#npTimeB');
+    if (tb) { if (b != null) { tb.hidden = false; tb.textContent = `B ${fmt(b)}`; } else tb.hidden = true; }
+    const tl = $('#npTimeline');
+    if (tl) {
+      tl.setAttribute('aria-valuemin', '0');
+      tl.setAttribute('aria-valuemax', String(Math.round(total)));
+      tl.setAttribute('aria-valuenow', String(Math.round(state.currentTime)));
+      tl.setAttribute('aria-valuetext', `${fmt(state.currentTime)} / ${fmt(total)}`);
+    }
+  }
+
+  function updateTimeUI() {
+    const cur = currentTrack();
+    if (cur) updateMiniTime();
+    const total = Math.max(state.duration, 1);
+    const progress = clamp(state.currentTime / total, 0, 1);
+    $$('.track-row.is-current').forEach((row) => {
+      const timeEl = row.querySelector('.track-time');
+      if (timeEl) timeEl.textContent = `${fmt(state.currentTime)} / ${fmt(total)}`;
+      const bar = row.querySelector('.track-progress span');
+      if (bar) bar.style.width = (progress * 100).toFixed(2) + '%';
+    });
+    updateTimelineUI();
+  }
+
+  function openNowPlaying() {
+    if (!currentTrack()) return;
+    renderNowPlaying();
+    updateTimeUI();
+    openOverlay('#nowPlaying');
+  }
+
+  function renderAll() {
+    renderBanner();
+    renderTopbar();
+    renderMain();
+    renderMiniPlayer();
+    renderNowPlaying();
+    updateTimeUI();
+  }
+
+  /* ───────────────────────── 19. YouTube 영상 보기 위치 ───────────────────────── */
+  function setYtVideoOn(on) {
+    const t = currentTrack();
+    const allowed = !!(on && t && t.kind === 'yt' && state.ytActive && state.ytPlayerPresent);
+    state.ytVideoOn = allowed;
+    document.body.classList.toggle('yt-video-on', allowed);
+    const host = $('#ytHost');
+    if (!host) return;
+    if (allowed) {
+      const cover = $('#npCover').getBoundingClientRect();
+      const wrap = $('#npCoverWrap').getBoundingClientRect();
+      let w = Math.max(120, cover.width || 224);
+      let h = w * 9 / 16;
+      if (h > (wrap.height || 224)) { h = wrap.height || 224; w = h * 16 / 9; }
+      const left = wrap.left + (wrap.width - w) / 2;
+      const top = wrap.top + (wrap.height - h) / 2;
+      host.style.left = `${Math.round(left)}px`;
+      host.style.top = `${Math.round(top)}px`;
+      host.style.width = `${Math.round(w)}px`;
+      host.style.height = `${Math.round(h)}px`;
+    } else {
+      host.style.left = '0px';
+      host.style.top = '0px';
+      host.style.width = '320px';
+      host.style.height = '180px';
+    }
+    const btn = $('#npVideoBtn');
+    if (btn && !btn.hidden) {
+      btn.setAttribute('aria-pressed', String(allowed));
+      const lbl = $('#npVideoLabel');
+      if (lbl) lbl.textContent = allowed ? '영상 숨기기' : '영상 보기';
+    }
+  }
+
+  /* ───────────────────────── 20. 오버레이 / 모달 / 토스트 ───────────────────────── */
+  const overlayStack = [];
+  let lastFocus = null;
+  let modalResolver = null;
+
+  function openOverlay(sel) {
+    const el = $(sel);
+    if (!el || !el.hidden) return;
+    lastFocus = document.activeElement;
+    el.hidden = false;
+    overlayStack.push(sel);
+    requestAnimationFrame(() => {
+      const target = el.querySelector('input:not([hidden]), button:not([hidden]):not([disabled])');
+      if (target) { try { target.focus({ preventScroll: true }); } catch (e) { /* ignore */ } }
+    });
+  }
+  function closeOverlay(sel) {
+    const el = $(sel);
+    if (!el || el.hidden) return;
+    el.hidden = true;
+    const i = overlayStack.lastIndexOf(sel);
+    if (i >= 0) overlayStack.splice(i, 1);
+    if (sel === '#nowPlaying') {
+      state.dragging = false;
+      if (state.ytVideoOn) setYtVideoOn(false);
+    }
+    if (lastFocus && document.contains(lastFocus) && lastFocus.focus) {
+      try { lastFocus.focus({ preventScroll: true }); } catch (e) { /* ignore */ }
+    }
+  }
+  function closeTopmost() {
+    if (!overlayStack.length) return false;
+    const top = overlayStack[overlayStack.length - 1];
+    if (top === '#modalBackdrop') resolveModal(null);
+    else closeOverlay(top);
+    return true;
+  }
+
+  function openModal(opts) {
+    return new Promise((resolve) => {
+      modalResolver = resolve;
+      const bd = $('#modalBackdrop');
+      $('#modalTitle').textContent = opts.title || '';
+      const msg = $('#modalMessage');
+      const text = opts.message || '';
+      msg.textContent = text;
+      msg.hidden = !text;
+
+      const extra = $('#modalExtra');
+      extra.innerHTML = '';
+      let hasExtra = false;
+      if (Array.isArray(opts.steps) && opts.steps.length) {
+        hasExtra = true;
+        const ol = document.createElement('ol');
+        ol.className = 'modal-steps';
+        opts.steps.forEach((step, idx) => {
+          const li = document.createElement('li');
+          const num = document.createElement('span');
+          num.className = 'step-num';
+          num.textContent = String(idx + 1);
+          const span = document.createElement('span');
+          span.textContent = step;
+          li.appendChild(num); li.appendChild(span);
+          ol.appendChild(li);
+        });
+        extra.appendChild(ol);
+      }
+      if (opts.note) {
+        hasExtra = true;
+        const p = document.createElement('p');
+        p.className = 'modal-note';
+        p.textContent = opts.note;
+        extra.appendChild(p);
+      }
+      extra.hidden = !hasExtra;
+
+      const input = $('#modalInput');
+      if (opts.input) {
+        input.hidden = false;
+        input.type = opts.input.type || 'text';
+        input.value = opts.input.value || '';
+        input.placeholder = opts.input.placeholder || '';
+        input.maxLength = opts.input.maxLength || 60;
+      } else {
+        input.hidden = true;
+        input.value = '';
+      }
+
+      const actions = $('#modalActions');
+      actions.innerHTML = '';
+      const buttons = Array.isArray(opts.buttons) && opts.buttons.length ? opts.buttons : [{ label: '확인', value: 'ok', kind: 'primary' }];
+      buttons.forEach((b, idx) => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = `btn btn--${b.kind || 'default'}`;
+        btn.textContent = b.label;
+        btn.addEventListener('click', () => {
+          resolveModal({ value: b.value, inputValue: input.hidden ? null : input.value });
+        });
+        actions.appendChild(btn);
+        if (idx === buttons.length - 1) btn.dataset.primary = '1';
+      });
+
+      bd.hidden = false;
+      overlayStack.push('#modalBackdrop');
+      requestAnimationFrame(() => {
+        if (!input.hidden) { try { input.focus({ preventScroll: true }); input.select(); } catch (e) { /* ignore */ } }
+        else {
+          const primary = actions.querySelector('[data-primary]');
+          if (primary) { try { primary.focus({ preventScroll: true }); } catch (e) { /* ignore */ } }
+        }
+      });
+    });
+  }
+  function resolveModal(result) {
+    const bd = $('#modalBackdrop');
+    if (bd.hidden) return;
+    bd.hidden = true;
+    const i = overlayStack.lastIndexOf('#modalBackdrop');
+    if (i >= 0) overlayStack.splice(i, 1);
+    const r = modalResolver;
+    modalResolver = null;
+    if (r) r(result);
+    if (lastFocus && document.contains(lastFocus) && lastFocus.focus) {
+      try { lastFocus.focus({ preventScroll: true }); } catch (e) { /* ignore */ }
+    }
+  }
+  function confirmModal(opts) {
+    return openModal({
+      title: opts.title,
+      message: opts.message,
+      steps: opts.steps,
+      buttons: [
+        { label: opts.cancelLabel || '취소', value: false, kind: 'ghost' },
+        { label: opts.confirmLabel || '확인', value: true, kind: opts.danger ? 'danger' : 'primary' }
+      ]
+    }).then((r) => !!(r && r.value === true));
+  }
+  function promptModal(opts) {
+    return openModal({
+      title: opts.title,
+      message: opts.message,
+      input: { value: (opts.input && opts.input.value) || '', placeholder: (opts.input && opts.input.placeholder) || '', maxLength: (opts.input && opts.input.maxLength) || 60 },
+      buttons: [
+        { label: opts.cancelLabel || '취소', value: null, kind: 'ghost' },
+        { label: opts.confirmLabel || '확인', value: 'ok', kind: 'primary' }
+      ]
+    }).then((r) => ((r && r.value === 'ok') ? String(r.inputValue == null ? '' : r.inputValue).trim() : null));
+  }
+
+  let toastTimer = null;
+  function showToast(message, opts) {
+    opts = opts || {};
+    const el = $('#toast');
+    if (!el) return;
+    el.innerHTML = '';
+    const span = document.createElement('span');
+    span.className = 'toast-msg';
+    span.textContent = message;
+    el.appendChild(span);
+    if (opts.actionLabel && typeof opts.onAction === 'function') {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'toast-action';
+      btn.textContent = opts.actionLabel;
+      btn.addEventListener('click', () => { hideToast(); opts.onAction(); });
+      el.appendChild(btn);
+    }
+    el.hidden = false;
+    el.style.animation = 'none';
+    void el.offsetWidth;
+    el.style.animation = '';
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(hideToast, opts.duration || 2800);
+  }
+  function hideToast() {
+    clearTimeout(toastTimer);
+    const el = $('#toast');
+    if (el) el.hidden = true;
+  }
+
+  /* ───────────────────────── 21. 테마 ───────────────────────── */
+  let darkQuery = null;
+  try { darkQuery = window.matchMedia('(prefers-color-scheme: dark)'); } catch (e) { darkQuery = null; }
+
+  function resolvedTheme(pref) {
+    if (pref === 'dark') return 'dark';
+    if (pref === 'light') return 'light';
+    return (darkQuery && darkQuery.matches) ? 'dark' : 'light';
+  }
+  function applyTheme(pref) {
+    state.themePref = (pref === 'dark' || pref === 'light' || pref === 'system') ? pref : 'system';
+    const resolved = resolvedTheme(state.themePref);
+    document.documentElement.dataset.theme = resolved;
+    document.documentElement.style.colorScheme = resolved;
+    // 상태바 색 동기화: 시스템일 때는 HTML의 media 설정을 그대로, 수동 선택 시 명시 색으로 고정
+    const metas = $$('meta[name="theme-color"]');
+    if (metas.length >= 2) {
+      if (state.themePref === 'system') {
+        metas[0].setAttribute('media', '(prefers-color-scheme: dark)');
+        metas[0].setAttribute('content', '#09090b');
+        metas[1].setAttribute('media', '(prefers-color-scheme: light)');
+        metas[1].setAttribute('content', '#f4f4f5');
+      } else {
+        metas[0].setAttribute('media', 'all');
+        metas[0].setAttribute('content', resolved === 'dark' ? '#09090b' : '#f4f4f5');
+        metas[1].setAttribute('media', 'not all');
+        metas[1].setAttribute('content', resolved === 'dark' ? '#09090b' : '#f4f4f5');
+      }
+    }
+    updateThemeSegUI();
+  }
+  function setThemePref(pref) {
+    applyTheme(pref);
+    lsSet(KEYS.theme, state.themePref);
+  }
+  function updateThemeSegUI() {
+    $$('#themeSeg [data-theme-choice]').forEach((b) => {
+      b.setAttribute('aria-pressed', String(b.dataset.themeChoice === state.themePref));
+    });
+  }
+
+  /* ───────────────────────── 22. 설정 / 저장공간 / 초기화 ───────────────────────── */
+  async function measureAppBytes() {
+    let total = 0;
+    try {
+      const keys = await idbKeys();
+      for (const key of keys) {
+        const rec = await idbGet(key);
+        if (rec) {
+          if (rec.blob && rec.blob.size) total += rec.blob.size;
+          if (rec.artwork && rec.artwork.size) total += rec.artwork.size;
+        }
+      }
+    } catch (e) { /* ignore */ }
+    return total;
+  }
+
+  async function refreshStorageInfo() {
+    let usage = 0; let quota = 0; let supported = false;
+    try {
+      if (navigator.storage && typeof navigator.storage.estimate === 'function') {
+        const est = await navigator.storage.estimate();
+        usage = est.usage || 0;
+        quota = est.quota || 0;
+        supported = true;
+      }
+    } catch (e) { supported = false; }
+    const appBytes = await measureAppBytes();
+    const usedShown = Math.max(appBytes, 0);
+    const usedEl = $('#stUsed');
+    if (usedEl) usedEl.textContent = (supported || appBytes > 0) ? formatBytes(usedShown) : '확인 불가';
+    const quotaEl = $('#stQuota');
+    if (quotaEl) quotaEl.textContent = supported ? formatBytes(quota) : '확인 불가';
+    const pct = (quota > 0) ? Math.min(100, (Math.max(usedShown, usage) / quota) * 100) : 0;
+    const bar = $('#stBar');
+    if (bar) bar.style.width = `${pct > 0 ? Math.max(pct, 1.5) : 0}%`;
+    const countsEl = $('#stCounts');
+    if (countsEl) {
+      const localCount = state.tracks.filter((t) => t.kind === 'local').length;
+      const ytCount = state.tracks.length - localCount;
+      countsEl.textContent = `곡 ${state.tracks.length}개 (MP3 ${localCount} · YouTube ${ytCount}) · 목록 ${state.playlists.length}개`;
+    }
+  }
+
+  function openSettings() {
+    updateThemeSegUI();
+    renderRateChips();
+    openOverlay('#settingsSheet');
+    refreshStorageInfo();
+  }
+
+  async function resetAllData() {
+    // 재생 완전 정지 + 오브젝트 URL 해제
+    stopEverything();
+    if (state.ytActive) { state.ytActive = false; }
+    artworkURLs.forEach((u) => { try { URL.revokeObjectURL(u); } catch (e) { /* ignore */ } });
+    artworkURLs.clear();
+    for (const key of ALL_STORAGE_KEYS) lsRemove(key);
+    try {
+      if (dbPromise) {
+        const db = await dbPromise.catch(() => null);
+        if (db && typeof db.close === 'function') db.close();
+      }
+    } catch (e) { /* ignore */ }
+    dbPromise = null;
+    await idbDeleteDatabase();
+
+    state.tracks = [];
+    state.playlists = [defaultPlaylist('발라드')];
+    state.activeQueueIDs = [];
+    state.currentTrackID = null;
+    state.recentTrackIDs = [];
+    state.folderProgress = {};
+    state.abRegions = {};
+    state.playbackRate = 1.0;
+    state.isPlaying = false;
+    state.isShuffle = false;
+    state.repeatMode = 'all';
+    state.currentTime = 0;
+    state.duration = 0;
+    state.abStart = null;
+    state.abEnd = null;
+    state.abLoopEnabled = false;
+    state.searchText = '';
+    state.selectedPlaylistID = null;
+    state.lastUpdated = new Date().toISOString();
+    state.recentLimit = 30;
+    state.ytActive = false;
+    state.ytWantedPlaying = false;
+    state.ytPlayerPresent = false;
+    state.ytVideoOn = false;
+    state.audioReady = false;
+    document.body.classList.remove('yt-video-on');
+
+    try { audioEl.removeAttribute('src'); audioEl.load(); } catch (e) { /* ignore */ }
+    try { ytStop(); yt.pendingLoad = null; } catch (e) { /* ignore */ }
+    const searchInput = $('#searchInput');
+    if (searchInput) searchInput.value = '';
+    if (state.tab === 'playlists') state.selectedPlaylistID = null;
+
+    applyTheme('system');
+    closeOverlay('#settingsSheet');
+    renderAll();
+    updateMediaSession();
+    showToast('모든 데이터를 초기화했어요.');
+  }
+
+  /* ───────────────────────── 23. 설치 안내 ───────────────────────── */
+  function openInstallGuide() {
+    if (isStandalone()) {
+      openModal({
+        title: '홈 화면에 추가',
+        message: '지금은 이미 독립 앱(standalone) 모드로 실행 중이에요. 홈 화면의 MP3Player 아이콘으로 실행하면 이렇게 주소창 없는 전체화면 앱으로 열립니다.',
+        buttons: [{ label: '확인', value: 'ok', kind: 'primary' }]
+      });
+      return;
+    }
+    const p = platformInfo();
+    let steps;
+    if (p.ios) {
+      steps = [
+        'Safari에서 이 페이지를 연 상태에서 공유 버튼(□↑)을 탭하세요.',
+        '아래로 내려 “홈 화면에 추가”를 선택하세요.',
+        '오른쪽 위 “추가”를 탭하면 홈 화면에 MP3Player 아이콘이 생깁니다.',
+        '홈 화면의 MP3Player 아이콘으로 실행하면 주소창 없는 전체화면 앱으로 열립니다.'
+      ];
+    } else if (p.android) {
+      steps = [
+        'Chrome에서 이 페이지를 연 상태에서 오른쪽 위 메뉴(⋮)를 탭하세요.',
+        '“앱 설치” 또는 “홈 화면에 추가”를 선택하세요.',
+        '홈 화면의 MP3Player 아이콘으로 실행하면 독립 앱처럼 열립니다.'
+      ];
+    } else {
+      steps = [
+        'Chrome 또는 Edge 주소창 오른쪽의 설치 아이콘(또는 메뉴의 “앱 설치”)을 클릭하세요.',
+        '설치된 MP3Player 앱을 열면 주소창 없는 독립 창으로 실행됩니다.'
+      ];
+    }
+    openModal({
+      title: '홈 화면에 추가',
+      message: '',
+      steps,
+      note: 'Safari 탭이 아니라 홈 화면의 MP3Player 아이콘으로 실행해야 단독 앱처럼 열립니다. 이 페이지는 HTTPS 주소로 열려 있어야 홈 화면 추가·오프라인 캐시가 동작합니다.',
+      buttons: [{ label: '확인', value: 'ok', kind: 'primary' }]
+    });
+  }
+
+  /* ───────────────────────── 24. 타임라인 드래그 ───────────────────────── */
+  function initTimeline() {
+    const el = $('#npTimeline');
+    if (!el) return;
+    let activePointer = null;
+    const ratioFromEvent = (e) => {
+      const rect = el.getBoundingClientRect();
+      if (!rect.width) return 0;
+      return clamp((e.clientX - rect.left) / rect.width, 0, 1);
+    };
+    const preview = (ratio) => {
+      if (!(state.duration > 0)) return;
+      state.currentTime = ratio * state.duration;
+      updateTimelineUI();
+      const tc = $('#npTimeCur');
+      if (tc) tc.textContent = fmt(state.currentTime);
+    };
+    el.addEventListener('pointerdown', (e) => {
+      if (!currentTrack() || !(state.duration > 0)) return;
+      activePointer = e.pointerId;
+      state.dragging = true;
+      try { el.setPointerCapture(e.pointerId); } catch (err) { /* ignore */ }
+      preview(ratioFromEvent(e));
+      e.preventDefault();
+    });
+    el.addEventListener('pointermove', (e) => {
+      if (!state.dragging || e.pointerId !== activePointer) return;
+      preview(ratioFromEvent(e));
+    });
+    const finish = (e, commit) => {
+      if (!state.dragging) return;
+      if (e && activePointer != null && e.pointerId !== activePointer) return;
+      state.dragging = false;
+      activePointer = null;
+      try { if (e && el.releasePointerCapture) el.releasePointerCapture(e.pointerId); } catch (err) { /* ignore */ }
+      if (commit && e && state.duration > 0) seekTo(ratioFromEvent(e) * state.duration);
+      else if (commit) seekTo(state.currentTime);
+      else { state.currentTime = currentActualTime(); updateTimeUI(); }
+    };
+    el.addEventListener('pointerup', (e) => finish(e, true));
+    el.addEventListener('pointercancel', (e) => finish(e, false));
+    el.addEventListener('keydown', (e) => {
+      if (e.key === 'ArrowLeft') { e.preventDefault(); seekBy(-5); }
+      else if (e.key === 'ArrowRight') { e.preventDefault(); seekBy(5); }
+    });
+  }
+
+  /* ───────────────────────── 25. 액션 시트 / 담기 시트 ───────────────────────── */
+  function openTrackMenu(trackID, contextPlaylistID) {
+    const t = trackByID(trackID);
+    if (!t) return;
+    state.actionContext = { trackID, contextPlaylistID: contextPlaylistID || null };
+    $('#actionTitle').textContent = '곡 메뉴';
+    const items = [
+      { key: 'play', icon: 'play', label: '바로 재생' },
+      { key: 'assign', icon: 'folder-plus', label: '플레이리스트에 담기' }
+    ];
+    if (contextPlaylistID) items.push({ key: 'removeFromPlaylist', icon: 'close', label: '이 목록에서 빼기', danger: true });
+    else items.push({ key: 'deleteTrack', icon: 'trash', label: '보관함에서 삭제', danger: true });
+    const list = $('#actionList');
+    list.innerHTML = `<p class="action-title-sub">${esc(t.title)} · ${esc(t.artist)}</p>` + items.map((it) =>
+      `<button class="action-item${it.danger ? ' action-item--danger' : ''}" type="button" data-action-item="${it.key}">${icon(it.icon)}<span>${esc(it.label)}</span></button>`
+    ).join('');
+    openOverlay('#actionSheet');
+  }
+
+  function handleActionItem(key) {
+    const ctx = state.actionContext;
+    if (!ctx) return;
+    const { trackID, contextPlaylistID } = ctx;
+    if (key === 'play') {
+      closeOverlay('#actionSheet');
+      let queue;
+      if (contextPlaylistID) {
+        const pl = playlistByID(contextPlaylistID);
+        queue = pl ? pl.trackIDs.slice() : null;
+      } else {
+        queue = visibleQueueIDs();
+      }
+      if (!queue || !queue.length) queue = allQueueIDs();
+      playTrack(trackID, queue, true);
+    } else if (key === 'assign') {
+      closeOverlay('#actionSheet');
+      openAssignSheet(trackID);
+    } else if (key === 'removeFromPlaylist' && contextPlaylistID) {
+      closeOverlay('#actionSheet');
+      toggleTrackInPlaylist(trackID, contextPlaylistID);
+      renderAll();
+      showToast('목록에서 뺐어요.');
+    } else if (key === 'deleteTrack') {
+      closeOverlay('#actionSheet');
+      const t = trackByID(trackID);
+      if (!t) return;
+      confirmModal({
+        title: '보관함에서 삭제',
+        message: `“${t.title}”을(를) 보관함에서 삭제할까요?\n이 기기에 저장된 파일도 함께 삭제됩니다.`,
+        confirmLabel: '삭제',
+        danger: true
+      }).then((ok) => { if (ok) removeTrack(trackID); });
+    }
+  }
+
+  function openAssignSheet(trackID) {
+    const t = trackByID(trackID);
+    if (!t) return;
+    state.assignTrackID = trackID;
+    $('#assignTrackName').textContent = `${t.title} · ${t.artist}`;
+    renderAssignList();
+    openOverlay('#assignSheet');
+  }
+  function renderAssignList() {
+    const t = trackByID(state.assignTrackID);
+    const list = $('#assignList');
+    if (!state.playlists.length) {
+      list.innerHTML = '<p class="assign-empty">아직 플레이리스트가 없어요. 아래에서 새로 만들어 담아 보세요.</p>';
+      return;
+    }
+    list.innerHTML = state.playlists.map((pl) => {
+      const included = !!(t && pl.trackIDs.includes(t.id));
+      return `<button class="assign-row${included ? ' is-included' : ''}" type="button" data-assign-playlist="${esc(pl.id)}" aria-pressed="${included}">
+        <span class="assign-check">${icon('check')}</span>
+        <span class="assign-name">${esc(pl.name)}</span>
+        <span class="assign-count">${pl.trackIDs.length}곡</span>
+      </button>`;
+    }).join('');
+  }
+
+  /* ───────────────────────── 26. 플레이리스트 프롬프트 ───────────────────────── */
+  async function promptNewPlaylist(onCreated) {
+    const name = await promptModal({ title: '새 플레이리스트', input: { value: '', placeholder: '이름 (예: 드라이브)' }, confirmLabel: '만들기' });
+    if (name == null) return null;
+    if (!name) { showToast('이름을 입력해 주세요.'); return null; }
+    const pl = createPlaylist(name);
+    renderAll();
+    if (typeof onCreated === 'function') onCreated(pl);
+    return pl;
+  }
+  async function promptRenamePlaylist(id) {
+    const pl = playlistByID(id);
+    if (!pl) return;
+    const name = await promptModal({ title: '플레이리스트 이름 변경', input: { value: pl.name, placeholder: '이름 (예: 드라이브)' }, confirmLabel: '저장' });
+    if (name == null) return;
+    if (!name) { showToast('이름을 입력해 주세요.'); return; }
+    renamePlaylist(id, name);
+    renderAll();
+    showToast('이름을 바꿨어요.');
+  }
+  async function confirmDeletePlaylist(id) {
+    const pl = playlistByID(id);
+    if (!pl) return;
+    const ok = await confirmModal({
+      title: '플레이리스트 삭제',
+      message: `“${pl.name}” 목록을 삭제할까요?\n곡 자체는 보관함에 그대로 남습니다.`,
+      confirmLabel: '삭제',
+      danger: true
+    });
+    if (!ok) return;
+    deletePlaylist(id);
+    renderAll();
+    showToast('플레이리스트를 삭제했어요.');
+  }
+
+  /* ───────────────────────── 27. YouTube 추가 시트 / 설정 UI ───────────────────────── */
+  function openYouTubeSheet() {
+    state.ytTargetPlaylistID = (state.tab === 'playlists' && state.selectedPlaylistID) ? state.selectedPlaylistID : null;
+    const input = $('#ytUrlInput');
+    input.value = '';
+    openOverlay('#ytSheet');
+    setTimeout(() => { try { input.focus({ preventScroll: true }); } catch (e) { /* ignore */ } }, 180);
+  }
+  async function submitYouTubeSheet() {
+    const input = $('#ytUrlInput');
+    const val = input.value.trim();
+    if (!val) { showToast('유튜브 링크를 입력해 주세요.'); return; }
+    const target = state.ytTargetPlaylistID;
+    state.ytTargetPlaylistID = null;
+    closeOverlay('#ytSheet');
+    await addYouTubeTrack(val, target);
+  }
+  async function pasteIntoYouTubeInput() {
+    try {
+      if (!navigator.clipboard || typeof navigator.clipboard.readText !== 'function') throw new Error('no clipboard');
+      const txt = await navigator.clipboard.readText();
+      if (txt && txt.trim()) {
+        $('#ytUrlInput').value = txt.trim();
+        $('#ytUrlInput').focus();
+      } else showToast('클립보드가 비어 있어요.');
+    } catch (e) {
+      showToast('붙여넣기가 허용되지 않았어요. 입력칸을 길게 눌러 붙여넣어 주세요.');
+    }
+  }
+
+  let addMenuOpen = false;
+  function toggleAddMenu(force) {
+    const menu = $('#addMenu');
+    const btn = $('#addBtn');
+    const open = (typeof force === 'boolean') ? force : !addMenuOpen;
+    addMenuOpen = open;
+    menu.hidden = !open;
+    btn.setAttribute('aria-expanded', String(open));
+  }
+
+  function triggerFilePicker(targetPlaylistID) {
+    state.pendingPickerTarget = targetPlaylistID || null;
+    const fi = $('#fileInput');
+    fi.value = '';
+    try { fi.click(); } catch (e) { /* ignore */ }
+  }
+
+  /* ───────────────────────── 28. 이벤트 바인딩 ───────────────────────── */
+  function wireActionRow(prefix, getQueueIDs, getPlaylistID) {
+    const shuf = $('#' + prefix + 'Shuffle');
+    if (shuf) shuf.addEventListener('click', () => {
+      state.isShuffle = !state.isShuffle;
+      renderAll();
+      showToast(state.isShuffle ? '셔플 켜짐' : '셔플 꺼짐', { duration: 1300 });
+    });
+    const rep = $('#' + prefix + 'Repeat');
+    if (rep) rep.addEventListener('click', () => {
+      state.repeatMode = nextRepeat(state.repeatMode);
+      renderAll();
+      showToast('반복: ' + REPEAT_LABEL[state.repeatMode], { duration: 1300 });
+    });
+    const play = $('#' + prefix + 'Play');
+    if (play) play.addEventListener('click', () => {
+      const queueIDs = getQueueIDs();
+      if (!queueIDs.length) { triggerFilePicker(getPlaylistID()); return; }
+      const cur = currentTrack();
+      if (cur && arraysEqual(state.activeQueueIDs, queueIDs)) { togglePlay(); return; }
+      const startID = state.isShuffle ? queueIDs[Math.floor(Math.random() * queueIDs.length)] : queueIDs[0];
+      playTrack(startID, queueIDs, true);
+    });
+  }
+
+  function queueForContainer(container) {
+    const kind = container && container.dataset ? container.dataset.queue : '';
+    if (kind === 'recent') return state.recentTrackIDs.slice();
+    if (kind === 'pd') {
+      const pl = playlistByID(state.selectedPlaylistID);
+      return pl ? pl.trackIDs.slice() : [];
+    }
+    return visibleQueueIDs();
+  }
+
+  function bindEvents() {
+    /* ── 상단 바 ── */
+    $('#backBtn').addEventListener('click', () => { state.selectedPlaylistID = null; renderAll(); const m = $('#main'); if (m) m.scrollTop = 0; });
+    $('#newPlaylistBtn').addEventListener('click', () => { promptNewPlaylist(); });
+    $('#settingsBtn').addEventListener('click', () => { toggleAddMenu(false); openSettings(); });
+    $('#addBtn').addEventListener('click', (e) => { e.stopPropagation(); toggleAddMenu(); });
+    document.addEventListener('click', (e) => {
+      if (addMenuOpen && !e.target.closest('.menu-wrap')) toggleAddMenu(false);
+    });
+    $('#addMenu').addEventListener('click', (e) => {
+      const item = e.target.closest('[data-menu]');
+      if (!item) return;
+      toggleAddMenu(false);
+      const kind = item.dataset.menu;
+      if (kind === 'pickFiles') {
+        const target = (state.tab === 'playlists' && state.selectedPlaylistID) ? state.selectedPlaylistID : null;
+        triggerFilePicker(target);
+      } else if (kind === 'addYouTube') {
+        openYouTubeSheet();
+      }
+    });
+
+    /* ── 설치 배너 ── */
+    $('#installHowBtn').addEventListener('click', openInstallGuide);
+    $('#installCloseBtn').addEventListener('click', () => { lsSet(KEYS.bannerDismissed, '1'); renderBanner(); });
+
+    /* ── 탭 바 ── */
+    $$('.tab-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const tab = btn.dataset.tab;
+        toggleAddMenu(false);
+        if (tab === 'playlists') state.selectedPlaylistID = null;
+        else state.selectedPlaylistID = null;
+        state.tab = tab;
+        renderAll();
+        const m = $('#main'); if (m) m.scrollTop = 0;
+      });
+    });
+
+    /* ── 메인 영역 (이벤트 위임) ── */
+    const main = $('#main');
+    main.addEventListener('click', (e) => {
+      const actionEl = e.target.closest('[data-action]');
+      if (actionEl) {
+        const action = actionEl.dataset.action;
+        if (action === 'trackMenu') {
+          e.stopPropagation();
+          openTrackMenu(actionEl.dataset.id, actionEl.dataset.playlistId || null);
+          return;
+        }
+        if (action === 'renamePlaylist') { e.stopPropagation(); promptRenamePlaylist(actionEl.dataset.id); return; }
+        if (action === 'deletePlaylist') { e.stopPropagation(); confirmDeletePlaylist(actionEl.dataset.id); return; }
+        if (action === 'resumeFolder') { resumeFolder(actionEl.dataset.folder); return; }
+        if (action === 'pickFiles') { triggerFilePicker(null); return; }
+        if (action === 'openYoutube') { openYouTubeSheet(); return; }
+      }
+      const row = e.target.closest('.track-row');
+      if (row) {
+        const container = row.closest('[data-queue]');
+        const queue = queueForContainer(container);
+        playTrack(row.dataset.trackId, queue.length ? queue : visibleQueueIDs(), true);
+        return;
+      }
+      const prow = e.target.closest('.playlist-row');
+      if (prow) {
+        state.selectedPlaylistID = prow.dataset.playlistId;
+        state.tab = 'playlists';
+        renderAll();
+        const m = $('#main'); if (m) m.scrollTop = 0;
+      }
+    });
+    main.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter' && e.key !== ' ') return;
+      const t = e.target;
+      if (t && t.classList && (t.classList.contains('track-row') || t.classList.contains('playlist-row'))) {
+        e.preventDefault();
+        t.click();
+      }
+    });
+
+    /* ── 검색 ── */
+    $('#searchInput').addEventListener('input', (e) => {
+      state.searchText = e.target.value || '';
+      renderMain();
+    });
+    $('#recentMoreBtn').addEventListener('click', () => {
+      state.recentLimit += 30;
+      renderRecent();
+    });
+
+    /* ── 플레이리스트 상세 도구 ── */
+    $('#pdRename').addEventListener('click', () => { if (state.selectedPlaylistID) promptRenamePlaylist(state.selectedPlaylistID); });
+    $('#pdDelete').addEventListener('click', () => { if (state.selectedPlaylistID) confirmDeletePlaylist(state.selectedPlaylistID); });
+
+    /* ── 액션 행 ── */
+    wireActionRow('cv', visibleQueueIDs, () => null);
+    wireActionRow('pd', () => { const pl = playlistByID(state.selectedPlaylistID); return pl ? pl.trackIDs.slice() : []; }, () => state.selectedPlaylistID);
+
+    /* ── 미니 플레이어 ── */
+    $('#miniPlayer').addEventListener('click', (e) => { if (e.target.closest('button')) return; openNowPlaying(); });
+    $('#miniPlayer').addEventListener('keydown', (e) => {
+      if ((e.key === 'Enter' || e.key === ' ') && e.target === $('#miniPlayer')) { e.preventDefault(); openNowPlaying(); }
+    });
+    $('#miniPlay').addEventListener('click', (e) => { e.stopPropagation(); togglePlay(); });
+    $('#miniNext').addEventListener('click', (e) => { e.stopPropagation(); nextTrack(true); });
+
+    /* ── 지금 재생 중 ── */
+    $('#npClose').addEventListener('click', () => closeOverlay('#nowPlaying'));
+    $('#npPlay').addEventListener('click', togglePlay);
+    $('#npPrev').addEventListener('click', prevTrack);
+    $('#npNext').addEventListener('click', () => nextTrack(true));
+    $('#npRew').addEventListener('click', () => seekBy(-SEEK_STEP));
+    $('#npFwd').addEventListener('click', () => seekBy(SEEK_STEP));
+    $('#npShuffle').addEventListener('click', () => { state.isShuffle = !state.isShuffle; renderAll(); showToast(state.isShuffle ? '셔플 켜짐' : '셔플 꺼짐', { duration: 1300 }); });
+    $('#npRepeat').addEventListener('click', () => { state.repeatMode = nextRepeat(state.repeatMode); renderAll(); showToast('반복: ' + REPEAT_LABEL[state.repeatMode], { duration: 1300 }); });
+    $('#npBtnA').addEventListener('click', markABPointA);
+    $('#npBtnB').addEventListener('click', markABPointB);
+    $('#npBtnAB').addEventListener('click', toggleABLoop);
+    $('#npBtnABC').addEventListener('click', clearABLoop);
+    $('#npVideoBtn').addEventListener('click', () => setYtVideoOn(!state.ytVideoOn));
+    $('#npRates').addEventListener('click', (e) => {
+      const chip = e.target.closest('[data-np-rate]');
+      if (!chip) return;
+      setPlaybackRate(parseFloat(chip.dataset.npRate));
+    });
+
+    /* ── 설정 ── */
+    $('#settingsClose').addEventListener('click', () => closeOverlay('#settingsSheet'));
+    $('#themeSeg').addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-theme-choice]');
+      if (btn) setThemePref(btn.dataset.themeChoice);
+    });
+    $('#rateRange').addEventListener('input', (e) => { setPlaybackRate(parseFloat(e.target.value)); });
+    $('#rateChips').addEventListener('click', (e) => {
+      const chip = e.target.closest('[data-rate]');
+      if (chip) setPlaybackRate(parseFloat(chip.dataset.rate));
+    });
+    $('#stRefresh').addEventListener('click', () => { refreshStorageInfo(); showToast('저장공간 정보를 다시 확인했어요.', { duration: 1500 }); });
+    $('#openInstallGuide').addEventListener('click', openInstallGuide);
+    $('#resetAllBtn').addEventListener('click', async () => {
+      const ok = await confirmModal({
+        title: '전체 초기화',
+        message: '저장된 모든 곡(MP3 원본 포함), 플레이리스트, 재생 기록, A-B 구간, 설정을 이 기기에서 삭제합니다.\n되돌릴 수 없어요.',
+        confirmLabel: '모두 삭제',
+        danger: true
+      });
+      if (ok) await resetAllData();
+    });
+
+    /* ── 유튜브 시트 ── */
+    $('#ytClose').addEventListener('click', () => closeOverlay('#ytSheet'));
+    $('#ytCancel').addEventListener('click', () => closeOverlay('#ytSheet'));
+    $('#ytAdd').addEventListener('click', submitYouTubeSheet);
+    $('#ytPaste').addEventListener('click', pasteIntoYouTubeInput);
+    $('#ytUrlInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); submitYouTubeSheet(); } });
+
+    /* ── 담기 시트 ── */
+    $('#assignDone').addEventListener('click', () => closeOverlay('#assignSheet'));
+    $('#assignList').addEventListener('click', (e) => {
+      const row = e.target.closest('[data-assign-playlist]');
+      if (!row || !state.assignTrackID) return;
+      toggleTrackInPlaylist(state.assignTrackID, row.dataset.assignPlaylist);
+      renderAssignList();
+      renderAll();
+    });
+    $('#assignNew').addEventListener('click', async () => {
+      const tid = state.assignTrackID;
+      if (!tid) return;
+      const name = await promptModal({ title: '새 플레이리스트', input: { value: '', placeholder: '이름 (예: 드라이브)' }, confirmLabel: '만들고 담기' });
+      if (name == null) return;
+      if (!name) { showToast('이름을 입력해 주세요.'); return; }
+      const pl = createPlaylist(name);
+      attachToPlaylist(tid, pl.id);
+      renderAssignList();
+      renderAll();
+      showToast(`“${pl.name}”에 담았어요.`);
+    });
+
+    /* ── 액션 시트 ── */
+    $('#actionClose').addEventListener('click', () => closeOverlay('#actionSheet'));
+    $('#actionList').addEventListener('click', (e) => {
+      const item = e.target.closest('[data-action-item]');
+      if (item) handleActionItem(item.dataset.actionItem);
+    });
+
+    /* ── 모달 ── */
+    $('#modalBackdrop').addEventListener('click', (e) => { if (e.target === $('#modalBackdrop')) resolveModal(null); });
+    $('#modalInput').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        const primary = $('#modalActions [data-primary]');
+        if (primary) primary.click();
+      }
+    });
+
+    /* ── 시트 바깥(배경) 탭으로 닫기 ── */
+    $$('.sheet-backdrop').forEach((bd) => {
+      bd.addEventListener('click', (e) => { if (e.target === bd) closeOverlay('#' + bd.id); });
+    });
+
+    /* ── 파일 입력 ── */
+    $('#fileInput').addEventListener('change', async () => {
+      const fi = $('#fileInput');
+      const files = Array.from(fi.files || []);
+      const target = state.pendingPickerTarget;
+      state.pendingPickerTarget = null;
+      fi.value = '';
+      if (!files.length) return;
+      await addLocalFiles(files, target);
+    });
+
+    /* ── 오디오 엘리먼트 이벤트 ── */
+    audioEl.addEventListener('playing', () => {
+      if (state.ytActive) return;
+      state.isPlaying = true;
+      state.audioReady = true;
+      startTicker();
+      renderAll();
+      updateMediaSession();
+    });
+    audioEl.addEventListener('pause', () => {
+      if (state.ytActive) return;
+      if (!state.isPlaying) return;
+      state.isPlaying = false;
+      stopTicker();
+      persistProgress(true);
+      renderAll();
+      updateMediaSession();
+    });
+    audioEl.addEventListener('ended', () => {
+      if (state.ytActive) return;
+      handleEnded();
+    });
+    audioEl.addEventListener('error', () => {
+      if (state.ytActive || !audioEl.getAttribute('src')) return;
+      state.isPlaying = false;
+      stopTicker();
+      showToast('이 오디오 파일은 재생할 수 없어요. 다른 파일이나 형식으로 다시 시도해 주세요.', { duration: 3600 });
+      renderAll();
+    });
+    audioEl.addEventListener('loadedmetadata', () => {
+      const d = audioEl.duration;
+      if (Number.isFinite(d) && d > 0) {
+        if (Math.abs(d - state.duration) > 0.05) state.duration = d;
+        const t = currentTrack();
+        if (t && t.kind === 'local' && Math.abs((t.duration || 0) - d) > 0.5) { t.duration = d; saveTracks(); }
+        updateTimeUI();
+      }
+    });
+    audioEl.addEventListener('seeked', () => { updateTimeUI(); });
+
+    /* ── 키보드 (Escape) ── */
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        if (closeTopmost()) { e.preventDefault(); return; }
+        if (addMenuOpen) toggleAddMenu(false);
+      }
+    });
+
+    /* ── 화면 회전/크기 변경: YouTube 영상 위치 재계산 ── */
+    window.addEventListener('resize', () => {
+      if (state.ytVideoOn) setYtVideoOn(true);
+    });
+    const npBody = $('.np-body');
+    if (npBody) npBody.addEventListener('scroll', () => { if (state.ytVideoOn) setYtVideoOn(true); }, { passive: true });
+
+    /* ── 시스템 테마 변경 ── */
+    if (darkQuery) {
+      const onChange = () => { if (state.themePref === 'system') applyTheme('system'); };
+      if (darkQuery.addEventListener) darkQuery.addEventListener('change', onChange);
+      else if (darkQuery.addListener) darkQuery.addListener(onChange);
+    }
+
+    /* ── 백그라운드/복귀 처리 ── */
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) {
+        persistProgress(true);
+        saveSessionState();
+        if (state.ytActive && state.isPlaying) state.ytResumeTime = Math.max(state.currentTime || 0, state.ytResumeTime || 0);
+        ytRecoverAttempted = false;
+      } else {
+        handleForegroundReturn();
+      }
+    });
+    window.addEventListener('pagehide', () => { persistProgress(true); saveSessionState(); });
+    window.addEventListener('pageshow', () => { handleForegroundReturn(); });
+    window.addEventListener('beforeunload', () => { persistProgress(true); saveSessionState(); });
+
+    /* ── 해시 딥링크 (manifest shortcuts) ── */
+    window.addEventListener('hashchange', () => {
+      const h = (location.hash || '').replace('#', '');
+      if (TAB_LABELS[h] && h !== state.tab) {
+        state.selectedPlaylistID = null;
+        state.tab = h;
+        renderAll();
+      }
+    });
+  }
+
+  let ytRecoverAttempted = false;
+  function handleForegroundReturn() {
+    // YouTube는 백그라운드에서 OS가 멈출 수 있음 → 복귀 시 한 번만 조용히 재개 시도 (루프 없음)
+    if (state.ytActive && state.isPlaying && !ytRecoverAttempted) {
+      ytRecoverAttempted = true;
+      setTimeout(() => {
+        if (document.hidden || !state.ytActive || !state.isPlaying) return;
+        const p = yt.player;
+        if (!p || !yt.ready) return;
+        let ps = -1;
+        try { ps = p.getPlayerState(); } catch (e) { return; }
+        if (ps === 1 || ps === 3) { syncYouTubeMeta(); return; }
+        if (ps === 0) { nextTrack(false); return; }
+        try {
+          p.setPlaybackRate(state.playbackRate);
+          let ct = 0;
+          try { ct = Number(p.getCurrentTime()) || 0; } catch (e) { ct = 0; }
+          const target = Math.max(state.currentTime || 0, state.ytResumeTime || 0);
+          if (Math.abs(ct - target) > 1.5) p.seekTo(target, true);
+          p.playVideo();
+        } catch (e) { /* ignore */ }
+      }, 350);
+    }
+    if (currentTrack()) { updateTimeUI(); updateMediaSession(); }
+  }
+
+  /* ───────────────────────── 29. Service Worker 등록 ───────────────────────── */
+  function registerServiceWorker() {
+    if (!('serviceWorker' in navigator)) return;
+    const isSecure = location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1';
+    if (!isSecure) return; // file:// 등에서는 Service Worker를 등록할 수 없음
+    navigator.serviceWorker.register('./sw.js').then((reg) => {
+      try { if (reg && reg.update) reg.update(); } catch (e) { /* ignore */ }
+    }).catch(() => { /* 오프라인 캐시는 없어도 앱은 동작 */ });
+  }
+
+  /* ───────────────────────── 30. 초기화 ───────────────────────── */
+  async function init() {
+    bindEvents();
+    initTimeline();
+    setupMediaSession();
+
+    try { await openDB(); } catch (e) { /* IndexedDB 없이도 UI는 동작 */ }
+    await loadAllState();
+    await loadAllArtworkURLs();
+
+    // manifest shortcuts 해시 (#library, #search …)
+    const h = (location.hash || '').replace('#', '');
+    if (TAB_LABELS[h]) state.tab = h;
+
+    applyTheme(state.themePref);
+    renderAll();
+    if (currentTrack()) updateMediaSession();
+
+    registerServiceWorker();
+    requestPersistentStorage();
+  }
+
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
+  else init();
+
+  // 디버깅용 (콘솔 확인)
+  try { window.__mp3player = { state: state, yt: yt, version: APP_VERSION, parseID3: parseID3, extractYouTubeID: extractYouTubeID }; } catch (e) { /* ignore */ }
+})();
