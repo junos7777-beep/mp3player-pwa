@@ -702,6 +702,7 @@
   }
 
   function tick() {
+    checkSleep();
     if (!state.isPlaying) { stopTicker(); return; }
     if (state.ytActive) {
       const p = yt.player;
@@ -990,6 +991,7 @@
     state.isPlaying = false;
     stopTicker();
     persistProgress(true);
+    if (sleepAfterSong) { sleepAfterSong = false; renderAll(); updateMediaSession(); return; }
     nextTrack(false);
   }
 
@@ -1716,6 +1718,7 @@
           failed++;
         } finally {
           putDone();
+          saving.done++; showSaving();
         }
       };
       const runPool = async (size, fn) => {
@@ -1723,6 +1726,7 @@
         const worker = async () => { while (cursor < jobs.length) await fn(jobs[cursor++]); };
         await Promise.all(Array.from({ length: Math.min(size, jobs.length) }, worker));
       };
+      saving.total += jobs.length; showSaving();
       (async () => {
         await runPool(4, save);
         saveTracks();
@@ -3327,16 +3331,23 @@
           const list = wrap && wrap.parentElement;
           if (!wrap || !list) return;
           e.preventDefault();
-          const startY = e.clientY;
+          let startY = e.clientY;
           wrap.classList.add('is-reordering');
 
+          const scroller = document.getElementById('main');
           const onMove = (ev) => {
+            const box = scroller.getBoundingClientRect();
+            const step = ev.clientY < box.top + 60 ? -14 : ev.clientY > box.bottom - 90 ? 14 : 0;
+            if (step) { const before = scroller.scrollTop; scroller.scrollTop += step; startY -= scroller.scrollTop - before; }
             const moveY = ev.clientY - startY;
             wrap.style.transform = `translateY(${moveY}px)`;
             const siblings = Array.from(list.querySelectorAll('.track-row-wrap:not(.is-reordering)'));
             for (const sib of siblings) {
               const r = sib.getBoundingClientRect();
-              if (ev.clientY < r.top + r.height / 2) { list.insertBefore(wrap, sib); return; }
+              if (ev.clientY < r.top + r.height / 2) {
+                if (wrap.nextElementSibling !== sib) { const o = wrap.offsetTop; list.insertBefore(wrap, sib); startY += wrap.offsetTop - o; wrap.style.transform = `translateY(${ev.clientY - startY}px)`; }
+                return;
+              }
             }
             // 목록 맨 끝에는 하단 요약 바가 있을 수 있으므로 그 앞에 넣습니다.
             const footer = Array.from(list.children).find((el) => el.classList && el.classList.contains('list-summary'));
@@ -3637,8 +3648,170 @@
   }
 
   /* ───────────────────────── 30. 초기화 ───────────────────────── */
+  /* ── v1.0.5: 관리 메뉴(선택·정렬·취침 타이머·백업), 저장 진행률 ── */
+  const saving = { done: 0, total: 0 };
+  function showSaving() {
+    let el = document.getElementById('saveBar');
+    if (!el) { el = document.createElement('div'); el.id = 'saveBar'; el.setAttribute('role', 'status'); document.body.appendChild(el); }
+    el.hidden = saving.done >= saving.total;
+    el.textContent = `${saving.done}/${saving.total}곡 저장 중…`;
+    if (el.hidden) saving.done = saving.total = 0;
+  }
+  window.addEventListener('beforeunload', (e) => { if (saving.total) { e.preventDefault(); e.returnValue = ''; } });
+
+  function panel(html) {
+    closePanel();
+    const el = document.createElement('div');
+    el.id = 'xPanel';
+    el.innerHTML = `<div class="x-box">${html}<button type="button" data-x="close">닫기</button></div>`;
+    document.body.appendChild(el);
+    return el;
+  }
+  function closePanel() { const el = document.getElementById('xPanel'); if (el) el.remove(); }
+  const openList = () => (state.tab === 'playlists' && state.selectedPlaylistID) ? playlistByID(state.selectedPlaylistID) : null;
+  const btn = (key, label) => `<button type="button" data-x="${key}">${label}</button>`;
+
+  let sleepAt = 0; let sleepAfterSong = false;
+  function checkSleep() {
+    if (!sleepAt || Date.now() < sleepAt) return;
+    sleepAt = 0;
+    if (state.isPlaying) togglePlay();
+    showToast('취침 타이머로 정지했어요.');
+  }
+  setInterval(checkSleep, 1000);
+
+  async function sortList(by) {
+    const pl = openList();
+    if (!await confirmModal({ title: '정렬할까요?', message: '지금 순서는 새 순서로 바뀝니다.', confirmLabel: '정렬' })) return;
+    const cmp = (a, b) => by === 'added' ? String(b.addedAt).localeCompare(String(a.addedAt))
+      : String(a[by]).localeCompare(String(b[by]), 'ko', { numeric: true });
+    const sorted = (pl ? pl.trackIDs.map(trackByID).filter(Boolean) : state.tracks.slice()).sort(cmp);
+    const ids = sorted.map((t) => t.id);
+    if (pl) { pl.trackIDs = ids; savePlaylists(); } else { state.tracks = sorted; saveTracks(); }
+    state.activeQueueIDs = ids.slice();
+    saveSessionState(); renderAll();
+  }
+
+  function openSelect() {
+    const pl = openList();
+    const list = pl ? pl.trackIDs.map(trackByID).filter(Boolean) : state.tracks;
+    const el = panel(`<input type="search" placeholder="제목·가수 검색">${btn('all', '보이는 곡 전체 선택/해제')}
+      <div class="x-list">${list.map((t) => `<label><input type="checkbox" value="${esc(t.id)}"> ${esc(t.title)} · ${esc(t.artist)}</label>`).join('')}</div>
+      ${btn('assign', '플레이리스트에 담기')}${btn('remove', pl ? '이 목록에서 빼기' : '보관함에서 삭제')}`);
+    el.querySelector('input[type=search]').addEventListener('input', (e) => {
+      const q = e.target.value.toLowerCase();
+      el.querySelectorAll('label').forEach((l) => { l.hidden = !l.textContent.toLowerCase().includes(q); });
+    });
+    el.dataset.pl = pl ? pl.id : '';
+  }
+  const checkedIDs = () => Array.from(document.querySelectorAll('#xPanel .x-list input:checked')).map((i) => i.value);
+
+  async function bulkRemove(ids, plID) {
+    closePanel();
+    if (!await confirmModal({ title: `${ids.length}곡을 ${plID ? '뺄까요?' : '삭제할까요?'}`, message: plID ? '보관함에는 남습니다.' : '저장된 음악 파일도 지워집니다.', confirmLabel: plID ? '빼기' : '삭제', danger: true })) return;
+    const gone = new Set(ids);
+    const keep = (id) => !gone.has(id);
+    if (plID) {
+      const pl = playlistByID(plID);
+      pl.trackIDs = pl.trackIDs.filter(keep); savePlaylists(); renderAll();
+      return;
+    }
+    if (gone.has(state.currentTrackID)) stopEverything();
+    for (const id of ids) {
+      const t = trackByID(id);
+      if (t) { delete state.abRegions[abKey(t)]; if (t.kind === 'yt') delete state.folderProgress[progressKey(t)]; }
+      if (artworkURLs.has(id)) { URL.revokeObjectURL(artworkURLs.get(id)); artworkURLs.delete(id); }
+      pendingFiles.delete(id);
+    }
+    Object.keys(state.folderProgress).forEach((k) => { if (gone.has(state.folderProgress[k].trackID)) delete state.folderProgress[k]; });
+    state.tracks = state.tracks.filter((t) => keep(t.id));
+    state.activeQueueIDs = state.activeQueueIDs.filter(keep);
+    state.recentTrackIDs = state.recentTrackIDs.filter(keep);
+    state.playlists.forEach((p) => { p.trackIDs = p.trackIDs.filter(keep); });
+    savePlaylists(); saveTracks(); saveProgress(); saveABRegions(); saveSessionState(); renderAll();
+    for (const id of ids) { try { await idbDelete(id); } catch (e) { /* ignore */ } }
+    showToast(`${ids.length}곡 삭제했어요.`);
+  }
+
+  const songKey = (t) => t.kind === 'yt' ? `yt|${t.videoID}` : `${t.fileName}|${t.size}`;
+  async function backup() {
+    const data = { app: 'mp3player-backup', library: state.tracks.map(songKey),
+      playlists: state.playlists.map((p) => ({ name: p.name, songs: p.trackIDs.map(trackByID).filter(Boolean).map(songKey) })) };
+    const file = new File([JSON.stringify(data)], 'playlist-backup.json', { type: 'application/json' });
+    if (navigator.canShare && navigator.canShare({ files: [file] })) {
+      try { await navigator.share({ files: [file] }); return; } catch (e) { if (e.name === 'AbortError') return; }
+    }
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(file); a.download = file.name; a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+  }
+  async function restore(file) {
+    let data = null;
+    try { data = JSON.parse(await file.text()); } catch (e) { /* 아래에서 처리 */ }
+    if (!data || data.app !== 'mp3player-backup') { showToast('백업 파일이 아니에요.'); return; }
+    if (!await confirmModal({ title: '복원할까요?', message: '곡 순서와, 이름이 같은 플레이리스트가 백업 내용으로 바뀝니다.', confirmLabel: '복원' })) return;
+    const have = new Map(state.tracks.map((t) => [songKey(t), t]));
+    const found = (keys) => keys.map((k) => have.get(k)).filter(Boolean);
+    const first = found(data.library); const used = new Set(first);
+    state.tracks = first.concat(state.tracks.filter((t) => !used.has(t)));
+    let missing = data.library.length - first.length;
+    for (const saved of data.playlists) {
+      let pl = state.playlists.find((p) => p.name === saved.name);
+      if (!pl) { pl = defaultPlaylist(saved.name); state.playlists.push(pl); }
+      pl.trackIDs = found(saved.songs).map((t) => t.id);
+    }
+    saveTracks(); savePlaylists(); renderAll();
+    showToast(missing ? `복원 완료 (${missing}곡은 파일이 없어 제외)` : '복원 완료');
+  }
+
+  function bindExtras() {
+    const open = document.createElement('button');
+    open.type = 'button'; open.className = 'pill-btn'; open.textContent = '관리';
+    document.querySelector('.topbar-actions').prepend(open);
+    open.addEventListener('click', () => {
+      const left = sleepAt ? ` (${Math.ceil((sleepAt - Date.now()) / 60000)}분 남음)` : sleepAfterSong ? ' (이 곡까지)' : '';
+      panel(`${btn('select', '여러 곡 선택')}<p>정렬</p>${btn('s:title', '제목순')}${btn('s:artist', '가수순')}${btn('s:added', '최근 추가순')}
+        <p>취침 타이머${left}</p>${btn('t:15', '15분')}${btn('t:30', '30분')}${btn('t:60', '60분')}${btn('t:song', '이 곡까지')}${btn('t:0', '끄기')}
+        <p>백업 (음악 파일 제외)</p>${btn('backup', '백업 저장')}<label class="x-file">백업 복원<input type="file" accept=".json,application/json" hidden></label>`);
+    });
+    document.addEventListener('change', (e) => {
+      if (!e.target.closest('.x-file') || !e.target.files[0]) return;
+      const f = e.target.files[0]; closePanel(); restore(f);
+    });
+    document.addEventListener('click', (e) => {
+      if (e.target.id === 'xPanel') { closePanel(); return; }
+      const b = e.target.closest('#xPanel [data-x]');
+      if (!b) return;
+      const k = b.dataset.x;
+      if (k === 'close') closePanel();
+      else if (k === 'select') openSelect();
+      else if (k === 'all') {
+        const boxes = Array.from(document.querySelectorAll('#xPanel label:not([hidden]) input'));
+        const on = boxes.some((i) => !i.checked); boxes.forEach((i) => { i.checked = on; });
+      } else if (k === 'assign' || k === 'remove') {
+        const ids = checkedIDs();
+        if (!ids.length) { showToast('곡을 선택해 주세요.'); return; }
+        if (k === 'remove') { bulkRemove(ids, document.getElementById('xPanel').dataset.pl); return; }
+        if (!state.playlists.length) { showToast('플레이리스트를 먼저 만들어 주세요.'); return; }
+        const el = panel(`<p>${ids.length}곡을 담을 목록</p>${state.playlists.map((p) => btn(`to:${esc(p.id)}`, esc(p.name))).join('')}`);
+        el.dataset.ids = ids.join(',');
+      } else if (k.startsWith('to:')) {
+        const id = k.slice(3);
+        document.getElementById('xPanel').dataset.ids.split(',').forEach((t) => attachToPlaylist(t, id, true));
+        savePlaylists(); closePanel(); renderAll(); showToast('담았어요.');
+      } else if (k.startsWith('s:')) { closePanel(); sortList(k.slice(2)); }
+      else if (k.startsWith('t:')) {
+        const v = k.slice(2);
+        sleepAfterSong = v === 'song';
+        sleepAt = Number(v) ? Date.now() + Number(v) * 60000 : 0;
+        closePanel(); showToast(v === '0' ? '타이머를 껐어요.' : '타이머를 설정했어요.');
+      } else if (k === 'backup') { closePanel(); backup(); }
+    });
+  }
+
   async function init() {
     bindEvents();
+    bindExtras();
     initTimeline();
     setupMediaSession();
 

@@ -1421,3 +1421,14 @@ html[data-theme="light"] .collage-lg { box-shadow: 0 14px 34px rgba(24, 24, 27, 
 
 /* v1.0.4: 화면 밖 곡은 그리기 생략 */
 .track-row-wrap { content-visibility: auto; contain-intrinsic-size: auto 60px; }
+
+/* v1.0.5 */
+#xPanel { position: fixed; inset: 0; z-index: 90; background: rgba(0,0,0,.6); display: flex; align-items: flex-end; justify-content: center; }
+.x-box { width: 100%; max-width: 520px; max-height: 85%; overflow: auto; padding: 16px 16px calc(16px + env(safe-area-inset-bottom)); border-radius: 18px 18px 0 0; background: var(--bg-elev, #141417); color: var(--text, #fff); display: flex; flex-wrap: wrap; gap: 8px; }
+.x-box p, .x-box input[type=search], .x-list { width: 100%; }
+.x-box button, .x-file, .x-box input[type=search] { flex: 1 1 auto; padding: 11px 12px; border-radius: 10px; border: 1px solid var(--divider, #333); background: transparent; color: inherit; font: inherit; text-align: center; }
+.x-list { max-height: 45vh; overflow: auto; }
+.x-list label { display: block; padding: 10px 4px; }
+.x-list label[hidden] { display: none; }
+#saveBar { position: fixed; top: calc(8px + env(safe-area-inset-top)); left: 50%; transform: translateX(-50%); z-index: 80; padding: 6px 14px; border-radius: 99px; background: #333; color: #fff; font-size: 13px; pointer-events: none; white-space: nowrap; }
+#saveBar[hidden] { display: none; }
