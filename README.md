@@ -99,13 +99,16 @@ python3 -m http.server 8080
 | `Theme_v1` *(PWA 추가)* | `system` \| `light` \| `dark` |
 | `InstallBannerDismissed_v1` *(PWA 추가)* | 안내 배너 닫음 여부 |
 | `LastUpdated_v1` *(PWA 추가)* | 보관함 마지막 업데이트 시각 |
+| `WindowSize_v1` *(v1.0.7)* | 마지막 창 크기 `{ w, h }` (데스크톱 브라우저/팝업에서 재실행 시 `resizeTo` 시도) |
+| `PlaybackSession_v1` *(v1.0.7)* | 마지막 재생 세션 스냅샷(실제 재생 중일 때만 `isPlaying:true` 기록 — 새 창에서 거짓 '재생 중' 방지) |
+| `MP3PlayerSyncState_v1` *(v1.0.7)* | `BroadcastChannel('mp3player-sync')` 미지원/백그라운드 컨텍스트용 재생 상태 미러(fallback) |
 
 ### IndexedDB
 - DB `mp3player-pwa-db` → 오브젝트 스토어 `blobs` (키 = 트랙 ID)
 - 값: `{ blob: MP3/오디오 원본 File, artwork: 앨범아트 Blob | null, addedAt }`
 
 ### Service Worker (`sw.js`)
-- `mp3player-shell-v1.0.0`: 앱 셸(HTML/CSS/JS/manifest/아이콘)만 프리캐시
+- `mp3player-shell-v1.0.7`: 앱 셸(HTML/CSS/JS/manifest/아이콘)만 프리캐시
 - 같은 출처 정적 자산: 캐시 우선 + 백그라운드 갱신 / 페이지 이동: 네트워크 우선 → 실패 시 캐시
 - **`youtube.com`, `youtube-nocookie.com`, `googlevideo.com`, `ytimg.com` 등 모든 외부 도메인 요청은 가로채지 않고 그대로 네트워크로 통과**시킵니다.
 
@@ -119,7 +122,9 @@ python3 -m http.server 8080
 - **주소(origin) 고정:** 다른 도메인/경로로 옮기면 기존 데이터가 보이지 않습니다.
 - **iOS의 저장 데이터 정리 정책:** 홈 화면에 추가한(설치된) 웹 앱은 Safari가 7일 미사용 시 저장 데이터를 비우는 대상에서 제외됩니다. 일반 탭으로만 오래 쓰지 않으면 데이터가 보존됩니다.
 - **HTTPS 필수:** Service Worker·PWA 설치·홈 화면 단독 실행·미디어 세션은 HTTPS(또는 localhost)에서만 동작합니다.
-- **다른 기기와 동기화 없음:** 모든 데이터는 이 기기의 브라우저에만 저장됩니다.
+- **다른 기기와 동기화 없음:** 모든 데이터는 이 기기의 브라우저에만 저장됩니다. 단, 같은 기기·같은 주소의 여러 탭/창 사이에서는 `BroadcastChannel('mp3player-sync')`(+ `localStorage` fallback)으로 재생 상태를 공유해 새로 연 창이 재생 중인 곡과 연동됩니다(제어 명령은 실제 재생 중인 창으로 전달).
+- **창 크기 기억(v1.0.7):** 데스크톱 브라우저/팝업에서는 마지막 창 크기를 `resizeTo`로 복원하지만, **iPadOS Safari·홈 화면 단독 PWA(Stage Manager 포함)에서는 OS 정책상 웹 JS의 `window.resizeTo()`가 무시되어 창 크기를 강제로 복원할 수 없습니다.**
+- **백그라운드 복귀(v1.0.7):** 앱으로 돌아오면(`visibilitychange`/`pageshow`/`focus`) 실제 `<audio>`·YouTube 플레이어 상태를 즉시 읽어 UI·타임라인·MediaSession을 재동기화합니다. 실제로 멈춰 있으면 '재생 중'으로 거짓 표시하지 않습니다.
 - **실제 기기 검증:** 데스크톱 Chromium(iPhone/iPad 뷰포트 에뮬레이션)에서 자동 테스트로 검증했으며, 실제 iPad/iPhone Safari의 홈 화면 standalone 실행·화면 방향 전환·잠금화면 미디어 컨트롤은 실제 기기에서 한 번 확인하는 것을 권장합니다.
 
 ## 8. 개인정보 / 네트워크

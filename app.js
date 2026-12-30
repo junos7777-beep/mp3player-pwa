@@ -11,7 +11,7 @@
   'use strict';
 
   /* ───────────────────────── 1. 상수 ───────────────────────── */
-  const APP_VERSION = '1.0.0';
+  const APP_VERSION = '1.0.7';
 
   const KEYS = {
     tracks: 'SavedTracks_v1',
@@ -26,7 +26,10 @@
     theme: 'Theme_v1',
     bannerDismissed: 'InstallBannerDismissed_v1',
     lastUpdated: 'LastUpdated_v1',
-    listSummary: 'ListSummary_v1'
+    listSummary: 'ListSummary_v1',
+    // v1.0.7 확장 키
+    windowSize: 'WindowSize_v1',
+    session: 'PlaybackSession_v1'
   };
   const ALL_STORAGE_KEYS = Object.values(KEYS);
 
@@ -154,6 +157,37 @@
     try { const v = JSON.parse(raw); return v == null ? fallback : v; } catch (e) { return fallback; }
   }
   function lsSetJSON(key, value) { return lsSet(key, JSON.stringify(value)); }
+
+  /* ── v1.0.7: 이전 창 크기 기억 (데스크톱 브라우저/팝업에서 동작, iPadOS 단독 앱은 OS가 창 크기를 제어) ── */
+  const WINDOW_SIZE_LIMITS = { minW: 320, maxW: 7680, minH: 240, maxH: 4320 };
+  function parseWindowSize(raw) {
+    let v = raw;
+    if (typeof raw === 'string') { try { v = JSON.parse(raw); } catch (e) { return null; } }
+    if (!v || typeof v !== 'object') return null;
+    const w = Math.round(Number(v.w));
+    const h = Math.round(Number(v.h));
+    if (!Number.isFinite(w) || !Number.isFinite(h)) return null;
+    if (w < WINDOW_SIZE_LIMITS.minW || w > WINDOW_SIZE_LIMITS.maxW) return null;
+    if (h < WINDOW_SIZE_LIMITS.minH || h > WINDOW_SIZE_LIMITS.maxH) return null;
+    return { w, h };
+  }
+  function saveWindowSize() {
+    try {
+      const size = parseWindowSize({ w: window.outerWidth, h: window.outerHeight });
+      if (!size) return false;
+      return lsSetJSON(KEYS.windowSize, size);
+    } catch (e) { return false; }
+  }
+  const saveWindowSizeDebounced = debounce(saveWindowSize, 300);
+  function restoreWindowSize() {
+    try {
+      const size = parseWindowSize(lsGet(KEYS.windowSize));
+      if (!size) return false;
+      if (window.outerWidth === size.w && window.outerHeight === size.h) return true;
+      window.resizeTo(size.w, size.h);
+      return true;
+    } catch (e) { return false; }
+  }
 
   /* ───────────────────────── 3. IndexedDB ───────────────────────── */
   let dbPromise = null;
@@ -382,6 +416,32 @@
     lsSetJSON(KEYS.recent, state.recentTrackIDs);
     if (state.currentTrackID) lsSet(KEYS.current, state.currentTrackID);
     else lsRemove(KEYS.current);
+    // v1.0.7: 다시 열었을 때 실제로 재생 중이 아닌데 '재생 중'으로 거짓 표시되지 않도록
+    // 실제 오디오/YouTube 상태를 기준으로만 isPlaying을 기록합니다.
+    const actual = getActualPlaybackState();
+    lsSetJSON(KEYS.session, {
+      trackID: state.currentTrackID || null,
+      isPlaying: !!(state.currentTrackID && actual.playing),
+      currentTime: Math.max(0, Number(actual.currentTime) || 0),
+      duration: Math.max(0, Number(actual.duration) || 0),
+      playbackRate: state.playbackRate,
+      savedAt: Date.now()
+    });
+  }
+  /* v1.0.7: 저장된 재생 세션을 읽되, 새 컨텍스트에서는 실제 재생이 없으므로 isPlaying은 항상 false로 시작합니다. */
+  function loadSessionSnapshot() {
+    const snap = lsGetJSON(KEYS.session, null);
+    if (!snap || typeof snap !== 'object') return null;
+    const rate = Number(snap.playbackRate);
+    return {
+      trackID: snap.trackID ? String(snap.trackID) : null,
+      isPlaying: false,
+      savedIsPlaying: !!snap.isPlaying,
+      currentTime: Math.max(0, Number(snap.currentTime) || 0),
+      duration: Math.max(0, Number(snap.duration) || 0),
+      playbackRate: (Number.isFinite(rate) && rate >= RATE_MIN && rate <= RATE_MAX) ? Math.round(rate * 20) / 20 : null,
+      savedAt: Number(snap.savedAt) || 0
+    };
   }
 
   /* 목록 맨 밑 요약(직전 추가 건수 + 총 곡수) — 보관함과 플레이리스트별로 마지막 추가 결과를 기억 */
@@ -495,6 +555,16 @@
         const entry = state.folderProgress[progressKey(ct)];
         if (entry && entry.duration > 0 && (!entry.trackID || entry.trackID === ct.id)) {
           state.currentTime = Math.min(entry.time || 0, ct.duration || entry.time || 0);
+        }
+      }
+      // v1.0.7: 저장된 세션 스냅샷은 위치만 참고하고, 새 창에서는 절대 isPlaying=true로 시작하지 않습니다.
+      // (다른 창/탭에서 실제 재생 중이면 동기화 계층이 SYNC_REQUEST로 확인해 그때만 true로 미러링합니다.)
+      const snap = loadSessionSnapshot();
+      state.isPlaying = false;
+      if (snap) {
+        if (snap.playbackRate != null) state.playbackRate = snap.playbackRate;
+        if (snap.trackID && snap.trackID === state.currentTrackID && !(state.currentTime > 0) && snap.currentTime > 0) {
+          state.currentTime = state.duration > 0 ? Math.min(snap.currentTime, state.duration) : snap.currentTime;
         }
       }
     })();
@@ -683,6 +753,71 @@
   let playRequestSeq = 0;
   let tickerId = null;
   let lastPosStateAt = 0;
+  let pendingLocalStart = null;
+
+  /* ── v1.0.7: 실제 오디오/YouTube 상태 읽기 & UI 재정합 ── */
+  function localAudioActuallyPlaying() {
+    if (state.ytActive) return false;
+    try { return !!(audioEl && audioEl.src && state.audioReady && !audioEl.paused && !audioEl.ended); }
+    catch (e) { return false; }
+  }
+  function getActualPlaybackState() {
+    if (state.ytActive) {
+      let ps = -1;
+      let ct = state.currentTime || 0;
+      let dur = state.duration || 0;
+      const p = yt.player;
+      if (p && yt.ready) {
+        try { ps = Number(p.getPlayerState()); } catch (e) { ps = -1; }
+        try { const v = Number(p.getCurrentTime()); if (Number.isFinite(v)) ct = v; } catch (e) { /* ignore */ }
+        try { const d = Number(p.getDuration()); if (Number.isFinite(d) && d > 0) dur = d; } catch (e) { /* ignore */ }
+      }
+      const playing = ps === 1 || ps === 3;
+      return { playing, currentTime: ct, duration: dur, playerState: ps, ended: ps === 0 };
+    }
+    let hasSrc = false;
+    let playing = false;
+    let ct = state.currentTime || 0;
+    let dur = state.duration || 0;
+    let ended = false;
+    try {
+      hasSrc = !!(audioEl && audioEl.src && state.audioReady);
+      if (hasSrc) {
+        playing = !audioEl.paused && !audioEl.ended;
+        ended = !!audioEl.ended;
+        const v = Number(audioEl.currentTime);
+        if (Number.isFinite(v)) ct = v;
+        if (Number.isFinite(audioEl.duration) && audioEl.duration > 0) dur = audioEl.duration;
+      }
+    } catch (e) { /* ignore */ }
+    return { playing, currentTime: ct, duration: dur, hasSrc, ended };
+  }
+  /** 백그라운드 복귀·포커스·pageshow 시 실제 재생 중인 오디오/YouTube에 맞춰
+   *  state.isPlaying·현재 위치·UI·MediaSession을 즉시 되맞춥니다. */
+  function reconcileWithActualPlayback() {
+    if (sync.applyingRemote || isFollower()) return false;
+    const actual = getActualPlaybackState();
+    const prevPlaying = state.isPlaying;
+    const prevTime = state.currentTime;
+    if (state.ytActive) {
+      if (actual.playing) state.isPlaying = true;
+      else if (actual.playerState === 2 || actual.playerState === 0 || actual.playerState === -1 || actual.playerState === 5) state.isPlaying = false;
+      if (actual.duration > 0) state.duration = actual.duration;
+      if (!state.dragging) state.currentTime = Math.max(0, actual.currentTime || 0);
+      if (state.isPlaying) startTicker(); else stopTicker();
+      if (actual.playing) syncYouTubeMeta();
+    } else {
+      state.isPlaying = !!(actual.playing && state.currentTrackID);
+      if (actual.hasSrc) {
+        if (actual.duration > 0) state.duration = actual.duration;
+        if (!state.dragging) state.currentTime = clamp(actual.currentTime || 0, 0, state.duration || actual.currentTime || 0);
+      }
+      if (state.isPlaying) startTicker(); else stopTicker();
+    }
+    renderAll();
+    updateMediaSession();
+    return state.isPlaying !== prevPlaying || Math.abs(state.currentTime - prevTime) > 0.4;
+  }
 
   function startTicker() {
     if (tickerId) return;
@@ -703,6 +838,7 @@
 
   function tick() {
     checkSleep();
+    if (isFollower()) { advanceMirrorTime(); return; }
     if (!state.isPlaying) { stopTicker(); return; }
     if (state.ytActive) {
       const p = yt.player;
@@ -811,6 +947,8 @@
    */
   async function playTrack(trackID, queue, autoPlay) {
     if (typeof autoPlay !== 'boolean') autoPlay = true;
+    // v1.0.7: 다른 창/탭이 재생을 소유 중이면 그쪽을 멈추게 하고 이 창에서 직접 재생을 시작합니다.
+    if (isFollower()) leaveFollowerForLocalPlayback();
     persistProgress(true);
     const track = trackByID(trackID);
     if (!track) return;
@@ -824,7 +962,8 @@
       stopTicker();
       pauseLocalAudio();
       state.currentTrackID = track.id;
-      const startSec = getResumeTime(track);
+      const startSec = pendingLocalStart != null ? pendingLocalStart : getResumeTime(track);
+      pendingLocalStart = null;
       state.currentTime = startSec;
       state.duration = track.duration || 0;
       state.ytResumeTime = startSec;
@@ -898,7 +1037,8 @@
       if (Math.abs((track.duration || 0) - d) > 0.5) { track.duration = d; saveTracks(); }
     }
     applyAudioRate();
-    const resume = getResumeTime(track);
+    const resume = pendingLocalStart != null ? pendingLocalStart : getResumeTime(track);
+    pendingLocalStart = null;
     const maxStart = Math.max(0, (state.duration || 0) - 0.5);
     const startPos = state.duration > 0 ? Math.min(resume, maxStart) : resume;
     try { audioEl.currentTime = startPos; } catch (e) { /* ignore */ }
@@ -929,6 +1069,10 @@
   }
 
   function togglePlay() {
+    // v1.0.7: 다른 창/탭이 실제 재생을 소유하고 있으면 재생/일시정지를 그쪽에 원격 전달
+    if (isFollower()) {
+      if (sendSyncCommand(state.isPlaying ? 'pause' : 'play')) return;
+    }
     if (state.ytActive) {
       if (state.isPlaying) {
         state.ytWantedPlaying = false;
@@ -967,7 +1111,7 @@
       playTrack(t.id, state.activeQueueIDs.length ? state.activeQueueIDs : allQueueIDs(), true);
       return;
     }
-    if (!audioEl.paused && state.isPlaying) {
+    if (!audioEl.paused && !audioEl.ended) {
       state.isPlaying = false;
       pauseLocalAudio();
       stopTicker();
@@ -991,12 +1135,19 @@
     state.isPlaying = false;
     stopTicker();
     persistProgress(true);
-    if (sleepAfterSong) { sleepAfterSong = false; renderAll(); updateMediaSession(); return; }
+    if (sleepAfterSong) {
+      sleepAfterSong = false; sleepAt = 0; sleepKind = 'off';
+      updateSleepUI();
+      renderAll(); updateMediaSession(); broadcastSyncState(true);
+      showToast('취침 타이머로 정지했어요.');
+      return;
+    }
     nextTrack(false);
   }
 
   function nextTrack(manual) {
     if (typeof manual !== 'boolean') manual = true;
+    if (isFollower()) { sendSyncCommand('next'); return; }
     persistProgress(true);
     const queue = state.activeQueueIDs.length ? state.activeQueueIDs : allQueueIDs();
     if (!queue.length) return;
@@ -1024,6 +1175,7 @@
   }
 
   function prevTrack() {
+    if (isFollower()) { sendSyncCommand('prev'); return; }
     if (state.currentTime > 3) { seekTo(0); return; }
     const queue = state.activeQueueIDs.length ? state.activeQueueIDs : allQueueIDs();
     if (!queue.length) return;
@@ -1038,12 +1190,21 @@
     let c = Number(t);
     if (!Number.isFinite(c)) c = 0;
     c = total > 0 ? clamp(c, 0, total) : Math.max(0, c);
+    if (isFollower()) {
+      if (sendSyncCommand('seek', c)) {
+        // 낙관적 UI 반영(소유자의 STATE가 곧 덮어씀)
+        state.currentTime = c;
+        updateTimeUI();
+        return;
+      }
+    }
     if (state.ytActive) {
       ytSeek(c);
       state.currentTime = c;
       persistProgress(true);
       updateTimeUI();
       updateMediaSessionPosition();
+      broadcastSyncState(true);
       return;
     }
     if (audioEl.src && state.audioReady) {
@@ -1053,11 +1214,20 @@
     persistProgress(true);
     updateTimeUI();
     updateMediaSessionPosition();
+    broadcastSyncState(true);
   }
   function seekBy(delta) { seekTo((state.dragging ? state.currentTime : currentActualTime()) + delta); }
 
   function setPlaybackRate(rate) {
     const clamped = Math.max(RATE_MIN, Math.min(RATE_MAX, Math.round((Number(rate) || 1) * 20) / 20));
+    if (isFollower()) {
+      if (sendSyncCommand('rate', clamped)) {
+        state.playbackRate = clamped;
+        updateRateUI();
+        updateMiniTime();
+        return;
+      }
+    }
     state.playbackRate = clamped;
     saveRate();
     applyAudioRate();
@@ -1065,6 +1235,7 @@
     updateRateUI();
     updateMiniTime();
     updateMediaSession();
+    broadcastSyncState(true);
   }
 
   function recordRecent(id) {
@@ -1431,6 +1602,359 @@
     } catch (e) { /* ignore */ }
   }
 
+  /* ───────────────────────── 10-B. v1.0.7: 탭/창 간 재생 상태 동기화 ───────────────────────── */
+  const SYNC_CHANNEL_NAME = 'mp3player-sync';
+  const SYNC_LS_KEY = 'MP3PlayerSyncState_v1';
+  const SYNC_HEARTBEAT_MS = 1000;
+  const SYNC_STALE_MS = 8000;                // 상태 미러/하트비트 신선도 기준
+  const SYNC_CMD_TIMEOUT_MS = 1500;
+
+  const sync = {
+    ctxId: uuid(),
+    channel: null,
+    supported: false,
+    ownerId: null,          // 실제 재생을 소유한 컨텍스트 ID
+    remote: null,           // 마지막으로 받은 원격 STATE
+    lastRemoteAt: 0,
+    lastSentAt: 0,
+    lastLocalActionAt: 0,
+    heartbeatTimer: null,
+    seenIds: new Set(),
+    applyingRemote: false,
+    pendingCmd: null,
+    stateSeq: 0
+  };
+
+  function isFollower() {
+    return !!(sync.ownerId && sync.ownerId !== sync.ctxId && sync.remote);
+  }
+  function isSyncOwner() { return sync.ownerId === sync.ctxId; }
+  function localAudioActive() {
+    if (state.ytActive) return !!(yt.player && yt.ready) || !!state.isPlaying;
+    try { return !!(audioEl && audioEl.src && state.audioReady); } catch (e) { return false; }
+  }
+
+  function buildSyncState() {
+    const actual = getActualPlaybackState();
+    return {
+      trackID: state.currentTrackID || null,
+      isPlaying: !!actual.playing,
+      ytActive: !!state.ytActive,
+      currentTime: state.dragging ? (state.currentTime || 0) : Math.max(0, Number(actual.currentTime) || 0),
+      duration: Math.max(0, Number(state.duration || actual.duration) || 0),
+      playbackRate: state.playbackRate,
+      isShuffle: !!state.isShuffle,
+      repeatMode: state.repeatMode,
+      sleep: { kind: sleepKind, endsAt: sleepAt || 0, afterSong: !!sleepAfterSong },
+      updatedAt: Date.now()
+    };
+  }
+
+  function postSyncMessage(msg, mirrorToLS) {
+    if (!msg) return;
+    try { if (sync.channel) sync.channel.postMessage(msg); } catch (e) { /* ignore */ }
+    if (mirrorToLS) {
+      try {
+        const mirror = Object.assign({}, msg);
+        delete mirror.to;
+        lsSet(SYNC_LS_KEY, JSON.stringify(mirror));
+      } catch (e) { /* ignore */ }
+    }
+  }
+
+  /** 내가 실제 재생 컨텍스트(소유자)일 때만 현재 상태를 브로드캐스트합니다.
+   *  allowInactive=true면 정지(곡 없음) 상태도 알려 다른 창이 비우도록 합니다. */
+  function broadcastSyncState(force, allowInactive) {
+    if (!sync.supported) return;
+    if (isFollower()) return;
+    if (!localAudioActive() && !allowInactive) return;
+    const now = Date.now();
+    if (!force && now - sync.lastSentAt < 350) return;
+    sync.lastSentAt = now;
+    sync.lastLocalActionAt = now;
+    sync.ownerId = sync.ctxId;
+    const msg = Object.assign({ id: uuid(), type: 'STATE', from: sync.ctxId, ownerId: sync.ctxId, at: now }, buildSyncState());
+    postSyncMessage(msg, true);
+  }
+
+  /** 새로 열린 창/복귀 시 기존 컨텍스트에 재생 상태를 요청합니다. */
+  function requestSyncState() {
+    if (!sync.supported) return;
+    if (isSyncOwner() && localAudioActive()) return; // 이미 내가 재생 소유자
+    postSyncMessage({ id: uuid(), type: 'SYNC_REQUEST', from: sync.ctxId, at: Date.now() }, false);
+    // 1) BroadcastChannel 응답이 없을 때만 localStorage 미러 폴백
+    setTimeout(() => {
+      if (isFollower() || isSyncOwner()) return;
+      let m = null;
+      const raw = lsGet(SYNC_LS_KEY);
+      if (raw) { try { m = JSON.parse(raw); } catch (e) { m = null; } }
+      const age = m ? Date.now() - (Number(m.at) || 0) : Infinity;
+      const usable = !!(m && m.type === 'STATE' && m.from !== sync.ctxId && age <= SYNC_STALE_MS);
+      if (!usable) { reconcileWithActualPlayback(); return; }
+      if (!sync.channel) {
+        // BroadcastChannel 미지원 환경: 신선한 미러를 사용하고 생존 확인
+        handleSyncMessage(m);
+        probeSyncOwner();
+        return;
+      }
+      // BC는 있는데 응답이 없음 → 미러의 소유자가 정말 살아 있는지 핑으로 확인
+      const target = m.from;
+      const seqAtPing = sync.stateSeq;
+      postSyncMessage({ id: uuid(), type: 'CMD', from: sync.ctxId, to: target, cmd: 'ping', at: Date.now() }, false);
+      setTimeout(() => {
+        if (sync.stateSeq > seqAtPing) return; // 소유자가 살아서 STATE를 보내옴
+        reconcileWithActualPlayback();
+      }, 700);
+    }, 220);
+    // 2) 응답이 없으면 실제(로컬) 상태 기준으로 정리 (거짓 '재생 중' 방지)
+    setTimeout(() => {
+      if (!sync.remote && !isSyncOwner()) reconcileWithActualPlayback();
+    }, 450);
+  }
+
+  /** 미러(팔로워) 상태의 소유자가 정말 살아있는지 확인합니다. 무응답이면 죽은 컨텍스트로 보고 로컬(정지) 상태로 복귀. */
+  function probeSyncOwner() {
+    if (!isFollower()) return;
+    const target = sync.ownerId;
+    const seqAtProbe = sync.stateSeq;
+    postSyncMessage({ id: uuid(), type: 'CMD', from: sync.ctxId, to: target, cmd: 'ping', at: Date.now() }, false);
+    setTimeout(() => {
+      if (sync.ownerId !== target) return;
+      if (sync.stateSeq > seqAtProbe) return; // 소유자 생존 확인됨(STATE 수신)
+      sync.ownerId = null;
+      sync.remote = null;
+      sync.lastRemoteAt = 0;
+      sync.pendingCmd = null;
+      state.isPlaying = false;
+      stopTicker();
+      reconcileWithActualPlayback();
+      renderAll();
+    }, 2500);
+  }
+
+  function handleSyncMessage(msg) {
+    if (!msg || typeof msg !== 'object' || typeof msg.type !== 'string') return;
+    if (msg.from === sync.ctxId) return;
+    if (msg.id) {
+      if (sync.seenIds.has(msg.id)) return;
+      sync.seenIds.add(msg.id);
+      if (sync.seenIds.size > 240) {
+        const first = sync.seenIds.values().next().value;
+        sync.seenIds.delete(first);
+      }
+    }
+    if (msg.to && msg.to !== sync.ctxId) return;
+    if (msg.type === 'SYNC_REQUEST') { handleSyncRequest(msg); return; }
+    if (msg.type === 'STATE') { handleRemoteSyncState(msg); return; }
+    if (msg.type === 'CMD') { handleSyncCommand(msg); return; }
+  }
+
+  function handleSyncRequest(msg) {
+    if (isFollower()) return;
+    if (!localAudioActive()) return; // 실제로 재생/로드 중인 컨텍스트만 응답
+    sync.ownerId = sync.ctxId;
+    const now = Date.now();
+    const stateMsg = Object.assign({ id: uuid(), type: 'STATE', from: sync.ctxId, to: msg.from, ownerId: sync.ctxId, at: now }, buildSyncState());
+    postSyncMessage(stateMsg, false);
+  }
+
+  function handleRemoteSyncState(msg) {
+    const remoteAt = Number(msg.at) || 0;
+    const localPlayingNow = localAudioActuallyPlaying() || (state.ytActive && !!getActualPlaybackState().playing);
+    if (localPlayingNow && msg.isPlaying) {
+      if (remoteAt > sync.lastLocalActionAt + 400) {
+        // 두 컨텍스트가 동시에 소리를 내면 더 최근 상태를 따르고 이쪽 소리를 멈춥니다(중복 재생 방지).
+        sync.applyingRemote = true;
+        try {
+          if (state.ytActive) { ytPause(); state.ytWantedPlaying = false; }
+          else pauseLocalAudio();
+          state.isPlaying = false;
+          stopTicker();
+          persistProgress(true);
+        } finally { sync.applyingRemote = false; }
+      } else {
+        // 내가 더 최신 소유자 → 내 상태를 다시 알림
+        broadcastSyncState(true);
+        return;
+      }
+    }
+    sync.ownerId = msg.ownerId || msg.from;
+    sync.remote = msg;
+    sync.lastRemoteAt = Date.now();
+    sync.stateSeq++;
+    applyRemoteState(msg);
+  }
+
+  function applyRemoteState(msg) {
+    sync.applyingRemote = true;
+    try {
+      if (!msg.trackID) {
+        // 소유자가 정지(곡 없음) 상태
+        if (!state.ytActive) { try { if (audioEl && !audioEl.paused) audioEl.pause(); } catch (e) { /* ignore */ } }
+        state.currentTrackID = null;
+        state.isPlaying = false;
+        state.currentTime = 0;
+        state.duration = 0;
+        if (msg.sleep) applyRemoteSleep(msg.sleep);
+        stopTicker();
+        renderAll();
+        updateMediaSession();
+        return;
+      }
+      const trackChanged = !!(msg.trackID && msg.trackID !== state.currentTrackID);
+      if (msg.trackID && trackByID(msg.trackID)) {
+        if (trackChanged) {
+          state.currentTrackID = msg.trackID;
+          const t = trackByID(msg.trackID);
+          if (t) { state.duration = Number(msg.duration) || t.duration || 0; loadABRegion(t); }
+          if (!state.ytActive) { try { if (audioEl && !audioEl.paused) audioEl.pause(); } catch (e) { /* ignore */ } }
+        } else if (Number(msg.duration) > 0) {
+          state.duration = Number(msg.duration);
+        }
+      }
+      const rate = Number(msg.playbackRate);
+      if (Number.isFinite(rate) && rate >= RATE_MIN && rate <= RATE_MAX) {
+        state.playbackRate = Math.round(rate * 20) / 20;
+      }
+      if (typeof msg.isShuffle === 'boolean') state.isShuffle = msg.isShuffle;
+      if (msg.repeatMode && REPEAT_LABEL[msg.repeatMode]) state.repeatMode = msg.repeatMode;
+      state.isPlaying = !!msg.isPlaying;
+      const at = Number(msg.at) || Date.now();
+      const elapsed = Math.max(0, (Date.now() - at) / 1000);
+      let t = Math.max(0, Number(msg.currentTime) || 0);
+      if (state.isPlaying) t += elapsed * (state.playbackRate || 1);
+      if (state.duration > 0) t = Math.min(t, state.duration);
+      state.currentTime = t;
+      if (msg.sleep) applyRemoteSleep(msg.sleep);
+      stopTicker();
+      if (state.isPlaying) startTicker();
+      renderAll();
+      updateMediaSession();
+    } finally { sync.applyingRemote = false; }
+  }
+
+  /** 팔로워(미러) 창의 시간을 소유자의 STATE 기준으로 외삽해 UI를 갱신합니다. */
+  function advanceMirrorTime() {
+    const r = sync.remote;
+    if (!r || !state.isPlaying) { stopTicker(); return; }
+    const at = Number(r.at) || Date.now();
+    const elapsed = Math.max(0, (Date.now() - at) / 1000);
+    let t = Math.max(0, Number(r.currentTime) || 0) + elapsed * (Number(r.playbackRate) || state.playbackRate || 1);
+    if (state.duration > 0) t = Math.min(t, state.duration);
+    if (!state.dragging) state.currentTime = t;
+    updateTimeUI();
+    if (Date.now() - lastPosStateAt > 900) { lastPosStateAt = Date.now(); updateMediaSessionPosition(); }
+  }
+
+  /** 팔로워에서 누른 제어 명령을 소유자에게 전달합니다. */
+  function sendSyncCommand(cmd, value) {
+    if (!isFollower()) return false;
+    const target = sync.ownerId;
+    const seqAtSend = sync.stateSeq;
+    const msg = { id: uuid(), type: 'CMD', from: sync.ctxId, to: target, cmd, value, at: Date.now() };
+    sync.pendingCmd = { cmd, value, at: msg.at, target, seqAtSend };
+    postSyncMessage(msg, false);
+    setTimeout(() => {
+      const pend = sync.pendingCmd;
+      if (!pend || pend.at !== msg.at) return;      // 다른 명령/응답으로 대체됨
+      sync.pendingCmd = null;
+      if (sync.ownerId !== target) return;           // 이미 소유자 변경
+      if (sync.stateSeq > seqAtSend) return;         // 소유자가 STATE로 반응함
+      // 소유자가 응답하지 않음 → 이 창이 직접 이어받아 실행
+      promoteToLocalOwner(cmd, value);
+    }, SYNC_CMD_TIMEOUT_MS);
+    return true;
+  }
+
+  /** 목록에서 곡을 직접 골라 재생할 때 등: 팔로워를 벗어나 이 창에서 재생합니다. */
+  function leaveFollowerForLocalPlayback() {
+    if (!isFollower()) return;
+    const oldOwner = sync.ownerId;
+    postSyncMessage({ id: uuid(), type: 'CMD', from: sync.ctxId, to: oldOwner, cmd: 'stop', at: Date.now() }, false);
+    sync.ownerId = sync.ctxId;
+    sync.remote = null;
+    sync.lastRemoteAt = 0;
+    sync.pendingCmd = null;
+  }
+
+  function promoteToLocalOwner(cmd, value) {
+    const trackID = state.currentTrackID;
+    const pos = state.currentTime || 0;
+    sync.ownerId = sync.ctxId;
+    sync.remote = null;
+    sync.lastRemoteAt = 0;
+    if (cmd === 'stop') {
+      state.isPlaying = false; state.currentTime = 0;
+      stopTicker(); renderAll(); updateMediaSession();
+      return;
+    }
+    if (!trackID || !trackByID(trackID)) return;
+    const seekTarget = Number(value);
+    pendingLocalStart = (cmd === 'seek' && Number.isFinite(seekTarget)) ? seekTarget : pos;
+    const queue = state.activeQueueIDs.length ? state.activeQueueIDs : allQueueIDs();
+    const wantPlay = cmd === 'play' || ((cmd === 'seek' || cmd === 'next' || cmd === 'prev' || cmd === 'rate') && state.isPlaying);
+    playTrack(trackID, queue, wantPlay);
+  }
+
+  function handleSyncCommand(msg) {
+    if (isFollower()) return;             // 팔로워는 명령을 실행하지 않음
+    if (!localAudioActive()) return;      // 실제 재생 컨텍스트만 실행
+    sync.ownerId = sync.ctxId;
+    const cmd = msg.cmd;
+    const value = Number(msg.value);
+    if (cmd === 'play') {
+      if (!state.isPlaying) {
+        if (state.ytActive || (audioEl.src && state.audioReady)) togglePlay();
+        else if (state.currentTrackID) {
+          pendingLocalStart = state.currentTime || 0;
+          playTrack(state.currentTrackID, state.activeQueueIDs.length ? state.activeQueueIDs : allQueueIDs(), true);
+        }
+      }
+    } else if (cmd === 'pause') {
+      if (state.isPlaying) togglePlay();
+    } else if (cmd === 'toggle') {
+      togglePlay();
+    } else if (cmd === 'seek' && Number.isFinite(value)) {
+      seekTo(value);
+    } else if (cmd === 'next') {
+      nextTrack(true);
+    } else if (cmd === 'prev') {
+      prevTrack();
+    } else if (cmd === 'stop') {
+      stopEverything();
+    } else if (cmd === 'rate' && Number.isFinite(value)) {
+      setPlaybackRate(value);
+    } else if (cmd === 'ping') {
+      // 생존 확인용 — 아래에서 STATE를 즉시 재전송
+    }
+    sync.lastLocalActionAt = Date.now();
+    setTimeout(() => broadcastSyncState(true), 60);
+  }
+
+  function initSync() {
+    sync.supported = true;
+    try {
+      if (typeof window.BroadcastChannel === 'function') {
+        sync.channel = new window.BroadcastChannel(SYNC_CHANNEL_NAME);
+        sync.channel.onmessage = (ev) => { try { handleSyncMessage(ev && ev.data); } catch (e) { /* ignore */ } };
+      }
+    } catch (e) { sync.channel = null; }
+    // localStorage fallback: BroadcastChannel 미지원/백그라운드 컨텍스트의 상태 미러
+    window.addEventListener('storage', (e) => {
+      if (!e || e.key !== SYNC_LS_KEY || !e.newValue) return;
+      let m = null;
+      try { m = JSON.parse(e.newValue); } catch (err) { return; }
+      if (m) handleSyncMessage(m);
+    });
+    sync.heartbeatTimer = setInterval(() => {
+      if (isFollower()) return;
+      if (!localAudioActive()) return;
+      const gap = state.isPlaying ? SYNC_HEARTBEAT_MS - 150 : 2800;
+      if (Date.now() - sync.lastSentAt >= gap) broadcastSyncState(true);
+    }, 500);
+    requestSyncState();
+  }
+
   /* ───────────────────────── 11. YouTube URL 파서 / oEmbed ───────────────────────── */
   function extractYouTubeID(input) {
     const s = String(input || '').trim();
@@ -1579,6 +2103,7 @@
   }
 
   function stopEverything() {
+    if (isFollower()) { sendSyncCommand('stop'); return; }
     playRequestSeq++;
     stopTicker();
     state.isPlaying = false;
@@ -1595,6 +2120,7 @@
     state.abLoopEnabled = false;
     saveSessionState();
     updateMediaSession();
+    broadcastSyncState(true, true);
   }
 
   async function removeTrack(id) {
@@ -2275,6 +2801,8 @@
       const repIcon = $('#npRepeatIcon');
       if (repIcon) repIcon.setAttribute('href', state.repeatMode === 'one' ? '#i-repeat-one' : '#i-repeat');
     }
+    // v1.0.7: 취침 타이머 상태/선택 강조(관리 메뉴와 같은 상태를 공유)
+    updateSleepUI();
   }
 
   function updateTimelineUI() {
@@ -2347,6 +2875,8 @@
     renderMiniPlayer();
     renderNowPlaying();
     updateTimeUI();
+    // v1.0.7: 상태가 바뀔 때마다 다른 창/탭/백그라운드 컨텍스트와 재생 상태를 공유
+    broadcastSyncState(false);
   }
 
   /* ───────────────────────── 19. YouTube 영상 보기 위치 ───────────────────────── */
@@ -2661,6 +3191,7 @@
 
   async function resetAllData() {
     // 재생 완전 정지 + 오브젝트 URL 해제
+    if (isFollower()) leaveFollowerForLocalPlayback();
     stopEverything();
     if (state.ytActive) { state.ytActive = false; }
     artworkURLs.forEach((u) => { try { URL.revokeObjectURL(u); } catch (e) { /* ignore */ } });
@@ -3464,6 +3995,16 @@
     $('#npBtnAB').addEventListener('click', toggleABLoop);
     $('#npBtnABC').addEventListener('click', clearABLoop);
     $('#npVideoBtn').addEventListener('click', () => setYtVideoOn(!state.ytVideoOn));
+    const sleepBtns = $('#npSleepBtns');
+    if (sleepBtns) {
+      sleepBtns.addEventListener('click', (e) => {
+        const b = e.target.closest('[data-sleep]');
+        if (!b) return;
+        const k = b.dataset.sleep;
+        if (k === '0') clearSleepTimer();
+        else setSleepTimer(k);
+      });
+    }
     $('#npRates').addEventListener('click', (e) => {
       const chip = e.target.closest('[data-np-rate]');
       if (!chip) return;
@@ -3555,23 +4096,43 @@
       await addLocalFiles(files, target);
     });
 
-    /* ── 오디오 엘리먼트 이벤트 ── */
-    audioEl.addEventListener('playing', () => {
-      if (state.ytActive) return;
+    /* ── 오디오 엘리먼트 이벤트 (v1.0.7: 실제 오디오 상태와 UI를 항상 1:1로 유지) ── */
+    audioEl.addEventListener('play', () => {
+      if (state.ytActive || sync.applyingRemote || isFollower()) return;
       state.isPlaying = true;
       state.audioReady = true;
       startTicker();
       renderAll();
       updateMediaSession();
     });
+    audioEl.addEventListener('playing', () => {
+      if (state.ytActive || sync.applyingRemote || isFollower()) return;
+      state.isPlaying = true;
+      state.audioReady = true;
+      startTicker();
+      renderAll();
+      updateMediaSession();
+      broadcastSyncState(true);
+    });
     audioEl.addEventListener('pause', () => {
-      if (state.ytActive) return;
+      if (state.ytActive || sync.applyingRemote) return;
+      // 실제로 멈춘 게 아니라 트랙 전환을 위해 잠시 멈춘 경우는 건너뜁니다.
+      if (!audioEl.paused) return;
       if (!state.isPlaying) return;
       state.isPlaying = false;
+      if (!state.dragging) state.currentTime = Number(audioEl.currentTime) || state.currentTime;
       stopTicker();
       persistProgress(true);
       renderAll();
       updateMediaSession();
+      broadcastSyncState(true);
+    });
+    audioEl.addEventListener('timeupdate', () => {
+      if (state.ytActive || state.dragging || sync.applyingRemote || isFollower()) return;
+      if (!audioEl.src || !state.audioReady) return;
+      const t = Number(audioEl.currentTime);
+      if (Number.isFinite(t)) state.currentTime = t;
+      updateTimeUI();
     });
     audioEl.addEventListener('ended', () => {
       if (state.ytActive) return;
@@ -3590,7 +4151,13 @@
         if (Math.abs(d - state.duration) > 0.05) state.duration = d;
         const t = currentTrack();
         if (t && t.kind === 'local' && Math.abs((t.duration || 0) - d) > 0.5) { t.duration = d; saveTracks(); }
+        // 메타데이터 로드 시점의 실제 오디오 상태로 재생 표시를 맞춥니다(거짓 '재생 중' 방지).
+        if (!sync.applyingRemote && !isFollower()) {
+          state.isPlaying = !!(audioEl.src && !audioEl.paused && !audioEl.ended && state.currentTrackID);
+          if (state.isPlaying) startTicker(); else stopTicker();
+        }
         updateTimeUI();
+        renderAll();
       }
     });
     audioEl.addEventListener('seeked', () => { updateTimeUI(); });
@@ -3603,9 +4170,10 @@
       }
     });
 
-    /* ── 화면 회전/크기 변경: YouTube 영상 위치 재계산 ── */
+    /* ── 화면 회전/크기 변경: YouTube 영상 위치 재계산 + 창 크기 기억(v1.0.7) ── */
     window.addEventListener('resize', () => {
       if (state.ytVideoOn) setYtVideoOn(true);
+      saveWindowSizeDebounced();
     });
     const npBody = $('.np-body');
     if (npBody) npBody.addEventListener('scroll', () => { if (state.ytVideoOn) setYtVideoOn(true); }, { passive: true });
@@ -3617,19 +4185,26 @@
       else if (darkQuery.addListener) darkQuery.addListener(onChange);
     }
 
-    /* ── 백그라운드/복귀 처리 ── */
+    /* ── 백그라운드/복귀 처리 (v1.0.7: 실제 재생 상태·원격 컨텍스트와 즉시 재동기화) ── */
     document.addEventListener('visibilitychange', () => {
       if (document.hidden) {
         persistProgress(true);
         saveSessionState();
         if (state.ytActive && state.isPlaying) state.ytResumeTime = Math.max(state.currentTime || 0, state.ytResumeTime || 0);
         ytRecoverAttempted = false;
+        broadcastSyncState(true);
       } else {
         handleForegroundReturn();
       }
     });
-    window.addEventListener('pagehide', () => { persistProgress(true); saveSessionState(); });
-    window.addEventListener('pageshow', () => { handleForegroundReturn(); });
+    window.addEventListener('pagehide', () => { persistProgress(true); saveSessionState(); broadcastSyncState(true); });
+    window.addEventListener('pageshow', (e) => {
+      // bfcache(persisted) 복원 포함: 실제 오디오 상태 기준으로 UI를 되맞추고 원격 상태도 확인
+      handleForegroundReturn();
+      if (e && e.persisted) requestSyncState();
+    });
+    window.addEventListener('focus', () => { handleForegroundReturn(); });
+    document.addEventListener('resume', () => { handleForegroundReturn(); });
     window.addEventListener('beforeunload', () => { persistProgress(true); saveSessionState(); });
 
     /* ── 해시 딥링크 (manifest shortcuts) ── */
@@ -3644,7 +4219,23 @@
   }
 
   let ytRecoverAttempted = false;
+  let lastForegroundSyncAt = 0;
   function handleForegroundReturn() {
+    // v1.0.7: 복귀 시 실제 <audio>/YouTube 상태를 먼저 UI·state에 즉시 재동기화
+    const now = Date.now();
+    if (isFollower()) {
+      if (document.visibilityState === 'visible' && now - lastForegroundSyncAt > 400) {
+        lastForegroundSyncAt = now;
+        requestSyncState();
+        setTimeout(() => { if (isFollower()) probeSyncOwner(); }, 500);
+      }
+      return;
+    }
+    reconcileWithActualPlayback();
+    if (document.visibilityState === 'visible' && now - lastForegroundSyncAt > 400) {
+      lastForegroundSyncAt = now;
+      requestSyncState();
+    }
     // YouTube는 백그라운드에서 OS가 멈출 수 있음 → 복귀 시 한 번만 조용히 재개 시도 (루프 없음)
     if (state.ytActive && state.isPlaying && !ytRecoverAttempted) {
       ytRecoverAttempted = true;
@@ -3703,12 +4294,82 @@
   const openList = () => (state.tab === 'playlists' && state.selectedPlaylistID) ? playlistByID(state.selectedPlaylistID) : null;
   const btn = (key, label) => `<button type="button" data-x="${key}">${label}</button>`;
 
-  let sleepAt = 0; let sleepAfterSong = false;
-  function checkSleep() {
-    if (!sleepAt || Date.now() < sleepAt) return;
-    sleepAt = 0;
+  /* ── v1.0.7: 취침 타이머 — 지금 재생 중(Now Playing)과 관리 메뉴가 같은 상태/함수를 공유 ── */
+  let sleepAt = 0;            // 종료 시각(ms). 0이면 시간 타이머 없음
+  let sleepAfterSong = false; // 이 곡이 끝나면 정지
+  let sleepKind = 'off';      // 'off' | '15' | '30' | '60' | 'song'
+
+  function sleepTimerActive() { return !!(sleepAt || sleepAfterSong); }
+  function sleepTimerLabel() {
+    if (sleepAfterSong) return '취침 타이머 · 곡 끝';
+    if (sleepAt) {
+      const remain = Math.max(0, Math.ceil((sleepAt - Date.now()) / 1000));
+      return `취침 타이머 · ${fmt(remain)}`;
+    }
+    return '취침 타이머 · 꺼짐';
+  }
+  function updateSleepUI() {
+    const label = $('#npSleepStatus');
+    if (label) {
+      label.textContent = sleepTimerLabel();
+      label.classList.toggle('is-on', sleepTimerActive());
+    }
+    $$('#npSleepBtns [data-sleep]').forEach((b) => {
+      const k = b.dataset.sleep;
+      const on = k !== '0' && sleepTimerActive() && sleepKind === k && (k === 'song' ? sleepAfterSong : !!sleepAt);
+      b.setAttribute('aria-pressed', String(on));
+    });
+    const panelLabel = document.querySelector('#xPanel .sleep-panel-status');
+    if (panelLabel) panelLabel.textContent = sleepTimerLabel();
+  }
+  function setSleepTimer(kind) {
+    const v = String(kind == null ? '0' : kind).trim();
+    if (v === 'song' || v === 'end') {
+      sleepAfterSong = true; sleepAt = 0; sleepKind = 'song';
+      showToast('이 곡이 끝나면 정지할게요.', { duration: 1600 });
+    } else {
+      const mins = Number(v);
+      sleepAfterSong = false;
+      if (Number.isFinite(mins) && mins > 0) {
+        sleepAt = Date.now() + mins * 60000;
+        sleepKind = String(mins);
+        showToast(`취침 타이머 ${mins}분 설정`, { duration: 1600 });
+      } else {
+        sleepAt = 0; sleepKind = 'off';
+        showToast('타이머를 껐어요.', { duration: 1600 });
+      }
+    }
+    updateSleepUI();
+    broadcastSyncState(true);
+  }
+  function clearSleepTimer() {
+    sleepAt = 0; sleepAfterSong = false; sleepKind = 'off';
+    updateSleepUI();
+    showToast('타이머를 껐어요.', { duration: 1600 });
+    broadcastSyncState(true);
+  }
+  function applyRemoteSleep(s) {
+    if (!s || typeof s !== 'object') return;
+    sleepAfterSong = !!s.afterSong;
+    sleepAt = sleepAfterSong ? 0 : (Number(s.endsAt) || 0);
+    sleepKind = s.kind ? String(s.kind) : (sleepAfterSong ? 'song' : (sleepAt ? 'custom' : 'off'));
+    if (!sleepAfterSong && !sleepAt) sleepKind = 'off';
+    updateSleepUI();
+  }
+  function stopPlaybackForSleep() {
+    if (isFollower()) { sendSyncCommand('pause'); return; }
     if (state.isPlaying) togglePlay();
-    showToast('취침 타이머로 정지했어요.');
+  }
+  function checkSleep() {
+    if (sleepAt && Date.now() >= sleepAt) {
+      sleepAt = 0; sleepAfterSong = false; sleepKind = 'off';
+      stopPlaybackForSleep();
+      updateSleepUI();
+      showToast('취침 타이머로 정지했어요.');
+      broadcastSyncState(true);
+      return;
+    }
+    if (sleepAt || sleepAfterSong) updateSleepUI();
   }
   setInterval(checkSleep, 1000);
 
@@ -3801,9 +4462,8 @@
     open.type = 'button'; open.className = 'pill-btn'; open.textContent = '관리';
     document.querySelector('.topbar-actions').prepend(open);
     open.addEventListener('click', () => {
-      const left = sleepAt ? ` (${Math.ceil((sleepAt - Date.now()) / 60000)}분 남음)` : sleepAfterSong ? ' (이 곡까지)' : '';
       panel(`${btn('select', '여러 곡 선택')}<p>정렬</p>${btn('s:title', '제목순')}${btn('s:artist', '가수순')}${btn('s:added', '최근 추가순')}
-        <p>취침 타이머${left}</p>${btn('t:15', '15분')}${btn('t:30', '30분')}${btn('t:60', '60분')}${btn('t:song', '이 곡까지')}${btn('t:0', '끄기')}
+        <p class="sleep-panel-status">${esc(sleepTimerLabel())}</p>${btn('t:15', '15분')}${btn('t:30', '30분')}${btn('t:60', '60분')}${btn('t:song', '곡 끝')}${btn('t:0', '끄기')}
         <p>백업 (음악 파일 제외)</p>${btn('backup', '백업 저장')}<label class="x-file">백업 복원<input type="file" accept=".json,application/json" hidden></label>`);
     });
     document.addEventListener('change', (e) => {
@@ -3834,14 +4494,15 @@
       } else if (k.startsWith('s:')) { closePanel(); sortList(k.slice(2)); }
       else if (k.startsWith('t:')) {
         const v = k.slice(2);
-        sleepAfterSong = v === 'song';
-        sleepAt = Number(v) ? Date.now() + Number(v) * 60000 : 0;
-        closePanel(); showToast(v === '0' ? '타이머를 껐어요.' : '타이머를 설정했어요.');
+        closePanel();
+        // v1.0.7: Now Playing의 취침 타이머와 같은 상태/함수 공유
+        if (v === '0') clearSleepTimer(); else setSleepTimer(v);
       } else if (k === 'backup') { closePanel(); backup(); }
     });
   }
 
   async function init() {
+    restoreWindowSize();
     bindEvents();
     bindExtras();
     initTimeline();
@@ -3855,6 +4516,7 @@
     if (TAB_LABELS[h]) state.tab = h;
 
     applyTheme(state.themePref);
+    initSync();
     renderAll();
     if (currentTrack()) updateMediaSession();
     loadAllArtworkURLs().then(() => { if (artworkURLs.size) renderAll(); });
@@ -3867,5 +4529,5 @@
   else init();
 
   // 디버깅용 (콘솔 확인)
-  try { window.__mp3player = { state: state, yt: yt, version: APP_VERSION, parseID3: parseID3, extractYouTubeID: extractYouTubeID }; } catch (e) { /* ignore */ }
+  try { window.__mp3player = { state: state, yt: yt, sync: sync, version: APP_VERSION, parseID3: parseID3, extractYouTubeID: extractYouTubeID, setSleepTimer: setSleepTimer, clearSleepTimer: clearSleepTimer, sleepTimerLabel: sleepTimerLabel, parseWindowSize: parseWindowSize, saveWindowSize: saveWindowSize, restoreWindowSize: restoreWindowSize, reconcileWithActualPlayback: reconcileWithActualPlayback }; } catch (e) { /* ignore */ }
 })();

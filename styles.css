@@ -844,6 +844,53 @@ body.has-banner .topbar { padding-top: 8px; }
 .np-ab-status.is-a { color: var(--a-color-strong); }
 .np-ab-status.is-loop { color: var(--accent-strong); font-weight: 600; }
 
+/* ───────────── v1.0.7: 취침 타이머 (지금 재생 중 · A-B 줄 아래 / 배속 줄 위) ───────────── */
+.np-sleep {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  flex: none;
+}
+.np-sleep-status {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-2);
+  text-align: center;
+  letter-spacing: 0.01em;
+  font-variant-numeric: tabular-nums;
+  transition: color 0.15s ease;
+}
+.np-sleep-status.is-on { color: var(--accent-strong); font-weight: 700; }
+.np-sleep-row {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 6px;
+  width: 100%;
+}
+.np-sleep-row .chip.sleep-chip {
+  width: 100%;
+  min-width: 0;
+  min-height: 44px;
+  padding: 0 2px;
+  border-radius: 13px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
+}
+.np-sleep-row .chip.sleep-chip:active { background: var(--surface-2); }
+.np-sleep-row .chip.sleep-chip[aria-pressed="true"] {
+  background: var(--accent);
+  border-color: transparent;
+  color: #fff;
+  box-shadow: 0 4px 14px var(--accent-ring);
+}
+
 .np-rates {
   display: flex;
   gap: 6px;
@@ -1260,6 +1307,10 @@ body.yt-video-on .np-cover-wrap .collage { visibility: hidden; }
   .np-ab-row { gap: 5px; }
   .np-ab-row .chip { padding: 0 10px; font-size: 12px; }
   .np-ab-status { min-height: 0; margin-top: -4px; font-size: 11.5px; }
+  .np-sleep { gap: 5px; }
+  .np-sleep-status { font-size: 11.5px; }
+  .np-sleep-row { gap: 5px; }
+  .np-sleep-row .chip.sleep-chip { min-height: 40px; font-size: 12px; border-radius: 12px; }
   .rate-chip { height: 40px; }
   .np-play { width: 56px; height: 56px; margin: 0 4px; }
   .np-play .icon { width: 26px; height: 26px; }
