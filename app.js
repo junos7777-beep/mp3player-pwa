@@ -1495,69 +1495,101 @@
   async function addLocalFiles(fileList, targetPlaylistID) {
     const files = Array.from(fileList || []).filter((f) => (f.type && f.type.indexOf('audio/') === 0) || AUDIO_EXT_RE.test(f.name));
     if (!files.length) { showToast('추가할 수 있는 오디오 파일이 없어요.'); return; }
+
     let added = 0; let skipped = 0;
-    const addedTracks = [];
+    const jobs = [];
+    const existingKeys = new Set(
+      state.tracks.filter((t) => t.kind === 'local').map((t) => `${t.fileName}|${t.size == null ? '' : t.size}`)
+    );
+
+    // 1. 경량 트랙 객체를 즉시 목록에 추가 (체감 지연 최소화)
     for (const file of files) {
+      const key = `${file.name}|${file.size}`;
       const dup = state.tracks.find((t) => t.kind === 'local' && t.fileName === file.name && (t.size == null || t.size === file.size));
-      if (dup) {
-        if (targetPlaylistID) attachToPlaylist(dup.id, targetPlaylistID);
+      if (dup || existingKeys.has(key)) {
+        if (dup && targetPlaylistID) attachToPlaylist(dup.id, targetPlaylistID, true);
         skipped++;
         continue;
       }
+      existingKeys.add(key);
+
       const id = uuid();
-      let meta = null;
-      try {
-        const head = await readHeadBuffer(file);
-        meta = parseID3(head);
-      } catch (e) { meta = null; }
-      let dur = 0;
-      try {
-        const probeUrl = URL.createObjectURL(file);
-        dur = await probeDuration(probeUrl);
-        URL.revokeObjectURL(probeUrl);
-      } catch (e) { dur = 0; }
-      const fallbackTitle = titleFromFileName(file.name);
-      const title = (meta && meta.title && meta.title.trim()) ? meta.title.trim() : fallbackTitle;
-      const artist = (meta && meta.artist && meta.artist.trim()) ? meta.artist.trim() : 'MP3';
-      const artwork = (meta && meta.picture) ? meta.picture : null;
-      try {
-        await idbPut(id, { blob: file, artwork, addedAt: new Date().toISOString() });
-      } catch (err) {
-        showToast(`“${file.name}” 저장 중 문제가 생겼어요. 기기 저장공간을 확인해 주세요.`, { duration: 3600 });
-        continue;
-      }
-      if (artwork) {
-        try { artworkURLs.set(id, URL.createObjectURL(artwork)); } catch (e) { /* ignore */ }
-      }
       const track = {
         id,
         kind: 'local',
         fileName: file.name,
         folder: DEFAULT_FOLDER,
-        title,
-        artist,
-        duration: Number.isFinite(dur) ? dur : 0,
-        hasArtwork: !!artwork,
+        title: titleFromFileName(file.name),
+        artist: 'MP3',
+        duration: 0,
+        hasArtwork: false,
         addedAt: new Date().toISOString(),
         size: file.size
       };
       state.tracks.push(track);
       state.activeQueueIDs.push(id);
       if (targetPlaylistID) attachToPlaylist(id, targetPlaylistID, true);
-      addedTracks.push(track);
+      jobs.push({ file, track });
       added++;
     }
+
     if (added > 0) {
       saveLastUpdated();
       saveTracks(); savePlaylists(); saveSessionState();
       requestPersistentStorage();
-      if (state.currentTrackID == null && addedTracks[0]) {
-        playTrack(addedTracks[0].id, state.activeQueueIDs, false);
+      if (state.currentTrackID == null && jobs[0]) {
+        playTrack(jobs[0].track.id, state.activeQueueIDs, false);
       } else {
         renderAll();
       }
-      showToast(skipped > 0 ? `${added}곡 추가 (이미 있던 ${skipped}곡은 건너뜀)` : `${added}곡을 추가했습니다.`);
+      showToast(skipped > 0 ? `${added}곡 즉시 추가 (중복 ${skipped}곡 제외, 정보 분석 중...)` : `${added}곡 즉시 추가 (정보 분석 중...)`);
+
+      // 2. IndexedDB 저장 + ID3/길이 추출을 동시성 4로 백그라운드 병렬 처리
+      let cursor = 0;
+      const worker = async () => {
+        while (cursor < jobs.length) {
+          const { file, track } = jobs[cursor++];
+          let meta = null;
+          try { meta = parseID3(await readHeadBuffer(file)); } catch (e) { meta = null; }
+          let dur = 0;
+          try {
+            const probeUrl = URL.createObjectURL(file);
+            dur = await probeDuration(probeUrl);
+            URL.revokeObjectURL(probeUrl);
+          } catch (e) { dur = 0; }
+
+          const artwork = (meta && meta.picture) ? meta.picture : null;
+          if (meta && meta.title && meta.title.trim()) track.title = meta.title.trim();
+          if (meta && meta.artist && meta.artist.trim()) track.artist = meta.artist.trim();
+          track.duration = Number.isFinite(dur) ? dur : 0;
+          track.hasArtwork = !!artwork;
+
+          try {
+            await idbPut(track.id, { blob: file, artwork, addedAt: track.addedAt });
+            if (artwork) {
+              try { artworkURLs.set(track.id, URL.createObjectURL(artwork)); } catch (e) { /* ignore */ }
+            }
+          } catch (err) {
+            showToast(`“${file.name}” 저장 중 문제가 생겼어요.`, { duration: 3000 });
+          }
+
+          // 전체 리렌더 대신 해당 행 텍스트/시간만 즉시 업데이트
+          document.querySelectorAll(`.track-row[data-track-id="${track.id}"]`).forEach((row) => {
+            const tEl = row.querySelector('.track-title');
+            const sEl = row.querySelector('.track-sub');
+            const dEl = row.querySelector('.track-time');
+            if (tEl) tEl.textContent = track.title;
+            if (sEl) sEl.textContent = `${track.artist} · ${track.folder}`;
+            if (dEl && state.currentTrackID !== track.id) dEl.textContent = fmt(track.duration);
+          });
+        }
+      };
+      Promise.all(Array.from({ length: Math.min(4, jobs.length) }, worker)).then(() => {
+        saveTracks();
+        renderAll();
+      });
     } else if (skipped > 0) {
+      savePlaylists();
       renderAll();
       showToast(targetPlaylistID ? '이미 보관함에 있는 곡이라 플레이리스트에 담았어요.' : '이미 보관함에 있는 곡이에요.');
     }
@@ -1648,18 +1680,22 @@
     const progress = isCurrent ? clamp(state.currentTime / total, 0, 1) : 0;
     const art = trackArtURL(t);
     const showWave = isCurrent && state.isPlaying;
-    return `<div class="track-row${isCurrent ? ' is-current' : ''}" data-track-id="${esc(t.id)}" role="button" tabindex="0" aria-label="${esc(t.title)} 재생">
-      <div class="track-main">
-        ${showWave ? `<span class="track-wave">${icon('waveform')}</span>` : ''}
-        ${collageHTML(art ? [art] : [], 'sm')}
-        <div class="track-text">
-          <div class="track-title">${esc(t.title)}</div>
-          <div class="track-sub">${esc(t.artist)} · ${esc(t.folder)}</div>
+    return `<div class="track-row-wrap" data-track-id="${esc(t.id)}" data-playlist-id="${playlistID ? esc(playlistID) : ''}">
+      <button class="track-swipe-del" type="button" data-action="swipeDelete" data-id="${esc(t.id)}" data-playlist-id="${playlistID ? esc(playlistID) : ''}" aria-label="삭제">삭제</button>
+      <div class="track-row${isCurrent ? ' is-current' : ''}" data-track-id="${esc(t.id)}" role="button" tabindex="0" aria-label="${esc(t.title)} 재생">
+        <div class="track-main">
+          <span class="track-drag-handle" aria-label="순서 이동">⋮⋮</span>
+          ${showWave ? `<span class="track-wave">${icon('waveform')}</span>` : ''}
+          ${collageHTML(art ? [art] : [], 'sm')}
+          <div class="track-text">
+            <div class="track-title">${esc(t.title)}</div>
+            <div class="track-sub">${esc(t.artist)} · ${esc(t.folder)}</div>
+          </div>
+          <span class="track-time">${isCurrent ? `${fmt(state.currentTime)} / ${fmt(total)}` : fmt(t.duration)}</span>
+          <button class="icon-btn track-more" type="button" data-action="trackMenu" data-id="${esc(t.id)}" data-playlist-id="${playlistID ? esc(playlistID) : ''}" aria-label="곡 메뉴">${icon('more')}</button>
         </div>
-        <span class="track-time">${isCurrent ? `${fmt(state.currentTime)} / ${fmt(total)}` : fmt(t.duration)}</span>
-        <button class="icon-btn track-more" type="button" data-action="trackMenu" data-id="${esc(t.id)}" data-playlist-id="${playlistID ? esc(playlistID) : ''}" aria-label="곡 메뉴">${icon('more')}</button>
+        ${isCurrent ? `<div class="track-progress"><span style="width:${(progress * 100).toFixed(2)}%"></span></div>` : ''}
       </div>
-      ${isCurrent ? `<div class="track-progress"><span style="width:${(progress * 100).toFixed(2)}%"></span></div>` : ''}
     </div>`;
   }
   function rowsHTML(ids, playlistID) {
@@ -2813,6 +2849,23 @@
       const actionEl = e.target.closest('[data-action]');
       if (actionEl) {
         const action = actionEl.dataset.action;
+        if (action === 'swipeDelete') {
+          e.stopPropagation();
+          const tid = actionEl.dataset.id;
+          const pid = actionEl.dataset.playlistId || '';
+          const t = trackByID(tid);
+          confirmModal({
+            title: pid ? '플레이리스트에서 뺄까요?' : '보관함에서 삭제',
+            message: t ? `“${t.title}”을(를) ${pid ? '이 목록에서 뺄까요?' : '보관함에서 삭제할까요?'}` : '선택한 곡을 삭제할까요?',
+            confirmLabel: '삭제',
+            danger: true
+          }).then((ok) => {
+            if (!ok) return;
+            if (pid) { toggleTrackInPlaylist(tid, pid); renderAll(); showToast('목록에서 뺐어요.'); }
+            else { removeTrack(tid); }
+          });
+          return;
+        }
         if (action === 'trackMenu') {
           e.stopPropagation();
           openTrackMenu(actionEl.dataset.id, actionEl.dataset.playlistId || null);
@@ -2876,6 +2929,133 @@
 
     /* ── 지금 재생 중 ── */
     $('#npClose').addEventListener('click', () => closeOverlay('#nowPlaying'));
+    /* ── 지금 재생 중 시트 아래로 스와이프 축소 ── */
+    (function bindNowPlayingSwipeDown() {
+      const sheet = $('#nowPlaying .np-sheet');
+      const header = $('#nowPlaying .np-header');
+      if (!sheet) return;
+      let startY = 0, dy = 0, startTime = 0, active = false;
+      sheet.addEventListener('pointerdown', (e) => {
+        if (e.target.closest('button, input, .timeline')) return;
+        const scroller = sheet.querySelector('.np-body');
+        if (header && !header.contains(e.target) && scroller && scroller.scrollTop > 0) return;
+        startY = e.clientY; dy = 0; startTime = performance.now(); active = true;
+        sheet.style.transition = 'none';
+      });
+      sheet.addEventListener('pointermove', (e) => {
+        if (!active) return;
+        dy = Math.max(0, e.clientY - startY);
+        if (dy > 0) sheet.style.transform = `translateY(${dy}px)`;
+      });
+      const finish = () => {
+        if (!active) return;
+        active = false;
+        const velocity = dy / Math.max(1, performance.now() - startTime);
+        sheet.style.transition = 'transform 0.22s ease';
+        if (dy > 110 || velocity > 0.65) {
+          sheet.style.transform = 'translateY(100%)';
+          setTimeout(() => { sheet.style.transform = ''; sheet.style.transition = ''; closeOverlay('#nowPlaying'); }, 180);
+        } else {
+          sheet.style.transform = '';
+          setTimeout(() => { sheet.style.transition = ''; }, 220);
+        }
+      };
+      sheet.addEventListener('pointerup', finish);
+      sheet.addEventListener('pointercancel', finish);
+    })();
+
+    /* ── 플레이리스트 좌측 스와이프 삭제 + 위/아래 드래그 순서 이동 ── */
+    (function bindTrackSwipeAndReorder() {
+      let sx = 0, sy = 0, dx = 0, lock = null, activeRow = null;
+      const SWIPE_W = 76;
+
+      document.addEventListener('pointerdown', (e) => {
+        const handle = e.target.closest('.track-drag-handle');
+        if (handle) {
+          const wrap = handle.closest('.track-row-wrap');
+          const list = wrap && wrap.parentElement;
+          if (!wrap || !list) return;
+          e.preventDefault();
+          const startY = e.clientY;
+          wrap.classList.add('is-reordering');
+
+          const onMove = (ev) => {
+            const moveY = ev.clientY - startY;
+            wrap.style.transform = `translateY(${moveY}px)`;
+            const siblings = Array.from(list.querySelectorAll('.track-row-wrap:not(.is-reordering)'));
+            for (const sib of siblings) {
+              const r = sib.getBoundingClientRect();
+              if (ev.clientY < r.top + r.height / 2) { list.insertBefore(wrap, sib); return; }
+            }
+            list.appendChild(wrap);
+          };
+          const onUp = () => {
+            document.removeEventListener('pointermove', onMove);
+            document.removeEventListener('pointerup', onUp);
+            document.removeEventListener('pointercancel', onUp);
+            wrap.classList.remove('is-reordering');
+            wrap.style.transform = '';
+            const ids = Array.from(list.querySelectorAll('.track-row-wrap')).map((el) => el.dataset.trackId);
+            const plId = wrap.dataset.playlistId;
+            if (plId) {
+              const pl = playlistByID(plId);
+              if (pl) {
+                pl.trackIDs = ids.filter((id) => pl.trackIDs.includes(id));
+                pl.updatedAt = new Date().toISOString();
+                savePlaylists();
+              }
+            } else {
+              const map = new Map(state.tracks.map((t) => [t.id, t]));
+              const reordered = ids.map((id) => map.get(id)).filter(Boolean);
+              const rest = state.tracks.filter((t) => !ids.includes(t.id));
+              state.tracks = reordered.concat(rest);
+              state.activeQueueIDs = ids.slice();
+              saveTracks();
+              saveSessionState();
+            }
+          };
+          document.addEventListener('pointermove', onMove);
+          document.addEventListener('pointerup', onUp);
+          document.addEventListener('pointercancel', onUp);
+          return;
+        }
+
+        const row = e.target.closest('.track-row');
+        if (!row || e.target.closest('button')) return;
+        document.querySelectorAll('.track-row.is-swiped').forEach((el) => {
+          if (el !== row) { el.classList.remove('is-swiped'); el.style.transform = ''; }
+        });
+        activeRow = row; sx = e.clientX; sy = e.clientY; dx = 0; lock = null;
+        row.style.transition = 'none';
+      });
+
+      document.addEventListener('pointermove', (e) => {
+        if (!activeRow) return;
+        const mx = e.clientX - sx, my = e.clientY - sy;
+        if (!lock && (Math.abs(mx) > 8 || Math.abs(my) > 8)) {
+          lock = Math.abs(mx) > Math.abs(my) ? 'h' : 'v';
+        }
+        if (lock !== 'h') return;
+        const base = activeRow.classList.contains('is-swiped') ? -SWIPE_W : 0;
+        dx = Math.min(0, Math.max(-SWIPE_W * 1.25, base + mx));
+        activeRow.style.transform = `translateX(${dx}px)`;
+      });
+
+      const endSwipe = () => {
+        if (!activeRow) return;
+        activeRow.style.transition = 'transform 0.2s ease';
+        if (lock === 'h' && dx <= -SWIPE_W * 0.5) {
+          activeRow.classList.add('is-swiped');
+          activeRow.style.transform = `translateX(${-SWIPE_W}px)`;
+        } else {
+          activeRow.classList.remove('is-swiped');
+          activeRow.style.transform = '';
+        }
+        activeRow = null;
+      };
+      document.addEventListener('pointerup', endSwipe);
+      document.addEventListener('pointercancel', endSwipe);
+    })();
     $('#npPlay').addEventListener('click', togglePlay);
     $('#npPrev').addEventListener('click', prevTrack);
     $('#npNext').addEventListener('click', () => nextTrack(true));

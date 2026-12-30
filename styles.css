@@ -1298,3 +1298,42 @@ html[data-theme="light"] .collage-lg { box-shadow: 0 14px 34px rgba(24, 24, 27, 
   }
   .track-wave .icon { animation: none; }
 }
+
+
+/* ───────────── 스와이프 삭제 / 드래그 순서 이동 ───────────── */
+.track-row-wrap {
+  position: relative;
+  overflow: hidden;
+  border-radius: 12px;
+}
+.track-swipe-del {
+  position: absolute;
+  inset: 0 0 0 auto;
+  width: 76px;
+  border: 0;
+  background: #e11d48;
+  color: #fff;
+  font-weight: 700;
+  font-size: 13px;
+  cursor: pointer;
+}
+.track-row-wrap .track-row {
+  background: var(--bg-elev, #141417);
+  touch-action: pan-y;
+}
+.track-drag-handle {
+  color: var(--text-3, #7c7c88);
+  padding: 8px 6px 8px 0;
+  font-size: 14px;
+  letter-spacing: -1px;
+  touch-action: none;
+  cursor: grab;
+  user-select: none;
+  -webkit-user-select: none;
+  flex: none;
+}
+.track-row-wrap.is-reordering {
+  z-index: 20;
+  opacity: 0.92;
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.45);
+}
