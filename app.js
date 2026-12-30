@@ -196,6 +196,21 @@
     tx.objectStore(STORE).put(value, key);
     return txDone(tx);
   }
+  /* v1.0.3: IndexedDB 저장이 아직 끝나지 않은 트랙 → 저장 완료를 기다리는 Promise.
+   * 방금 추가된 곡을 저장 전에 재생/선택하려 하면 이 Promise를 await한 뒤 다시 조회합니다. */
+  const pendingTrackPuts = new Map();
+  function registerPendingTrackPut(trackID) {
+    let resolveFn;
+    const promise = new Promise((resolve) => { resolveFn = resolve; });
+    pendingTrackPuts.set(trackID, promise);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      if (pendingTrackPuts.get(trackID) === promise) pendingTrackPuts.delete(trackID);
+      resolveFn();
+    };
+  }
   async function idbDelete(key) {
     const db = await openDB();
     const tx = db.transaction(STORE, 'readwrite');
@@ -836,6 +851,17 @@
     let rec = null;
     try { rec = await idbGet(track.id); } catch (e) { rec = null; }
     if (seq !== playRequestSeq) return;
+    // v1.0.3: 방금 추가되어 아직 IndexedDB 저장 중인 곡이면 저장 완료를 기다린 뒤 다시 조회
+    if (!rec || !rec.blob) {
+      const pending = pendingTrackPuts.get(track.id);
+      if (pending) {
+        try { await pending; } catch (e) { /* ignore */ }
+        if (seq !== playRequestSeq) return;
+        if (!trackByID(track.id)) return;
+        try { rec = await idbGet(track.id); } catch (e) { rec = null; }
+        if (seq !== playRequestSeq) return;
+      }
+    }
     if (!rec || !rec.blob) {
       showToast('오디오 데이터를 찾을 수 없어요. 곡을 다시 추가해 주세요.');
       return;
@@ -1540,6 +1566,7 @@
   }
 
   function stopEverything() {
+    playRequestSeq++;
     stopTicker();
     state.isPlaying = false;
     state.ytWantedPlaying = false;
@@ -1628,7 +1655,7 @@
       state.tracks.push(track);
       state.activeQueueIDs.push(id);
       if (targetPlaylistID && attachToPlaylist(id, targetPlaylistID, true)) addedToPlaylist++;
-      jobs.push({ file, track });
+      jobs.push({ file, track, putDone: registerPendingTrackPut(id) });
       added++;
     }
 
@@ -1649,40 +1676,49 @@
       let cursor = 0;
       const worker = async () => {
         while (cursor < jobs.length) {
-          const { file, track } = jobs[cursor++];
-          let meta = null;
-          try { meta = parseID3(await readHeadBuffer(file)); } catch (e) { meta = null; }
-          let dur = 0;
+          const job = jobs[cursor++];
+          const { file, track } = job;
           try {
-            const probeUrl = URL.createObjectURL(file);
-            dur = await probeDuration(probeUrl);
-            URL.revokeObjectURL(probeUrl);
-          } catch (e) { dur = 0; }
+            let meta = null;
+            try { meta = parseID3(await readHeadBuffer(file)); } catch (e) { meta = null; }
 
-          const artwork = (meta && meta.picture) ? meta.picture : null;
-          if (meta && meta.title && meta.title.trim()) track.title = meta.title.trim();
-          if (meta && meta.artist && meta.artist.trim()) track.artist = meta.artist.trim();
-          track.duration = Number.isFinite(dur) ? dur : 0;
-          track.hasArtwork = !!artwork;
+            const artwork = (meta && meta.picture) ? meta.picture : null;
+            if (meta && meta.title && meta.title.trim()) track.title = meta.title.trim();
+            if (meta && meta.artist && meta.artist.trim()) track.artist = meta.artist.trim();
+            track.hasArtwork = !!artwork;
 
-          try {
-            await idbPut(track.id, { blob: file, artwork, addedAt: track.addedAt });
-            if (artwork) {
-              try { artworkURLs.set(track.id, URL.createObjectURL(artwork)); } catch (e) { /* ignore */ }
+            // v1.0.3: 길이 추출(최대 9초 대기)보다 IndexedDB 저장을 먼저 끝내고 대기 중인 재생을 깨움
+            try {
+              await idbPut(track.id, { blob: file, artwork, addedAt: track.addedAt });
+              if (artwork) {
+                try { artworkURLs.set(track.id, URL.createObjectURL(artwork)); } catch (e) { /* ignore */ }
+              }
+            } catch (err) {
+              showToast(`“${file.name}” 저장 중 문제가 생겼어요.`, { duration: 3000 });
+            } finally {
+              if (job.putDone) job.putDone();
             }
-          } catch (err) {
-            showToast(`“${file.name}” 저장 중 문제가 생겼어요.`, { duration: 3000 });
-          }
 
-          // 전체 리렌더 대신 해당 행 텍스트/시간만 즉시 업데이트
-          document.querySelectorAll(`.track-row[data-track-id="${track.id}"]`).forEach((row) => {
-            const tEl = row.querySelector('.track-title');
-            const sEl = row.querySelector('.track-sub');
-            const dEl = row.querySelector('.track-time');
-            if (tEl) tEl.textContent = track.title;
-            if (sEl) sEl.textContent = `${track.artist} · ${track.folder}`;
-            if (dEl && state.currentTrackID !== track.id) dEl.textContent = fmt(track.duration);
-          });
+            let dur = 0;
+            try {
+              const probeUrl = URL.createObjectURL(file);
+              dur = await probeDuration(probeUrl);
+              URL.revokeObjectURL(probeUrl);
+            } catch (e) { dur = 0; }
+            track.duration = Number.isFinite(dur) ? dur : 0;
+
+            // 전체 리렌더 대신 해당 행 텍스트/시간만 즉시 업데이트
+            document.querySelectorAll(`.track-row[data-track-id="${track.id}"]`).forEach((row) => {
+              const tEl = row.querySelector('.track-title');
+              const sEl = row.querySelector('.track-sub');
+              const dEl = row.querySelector('.track-time');
+              if (tEl) tEl.textContent = track.title;
+              if (sEl) sEl.textContent = `${track.artist} · ${track.folder}`;
+              if (dEl && state.currentTrackID !== track.id) dEl.textContent = fmt(track.duration);
+            });
+          } finally {
+            if (job.putDone) job.putDone();
+          }
         }
       };
       Promise.all(Array.from({ length: Math.min(4, jobs.length) }, worker)).then(() => {
