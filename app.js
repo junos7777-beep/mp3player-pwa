@@ -3324,18 +3324,18 @@
       let sx = 0, sy = 0, dx = 0, lock = null, activeRow = null;
       const SWIPE_W = 76;
 
-      document.addEventListener('pointerdown', (e) => {
-        const handle = e.target.closest('.track-drag-handle');
-        if (handle) {
-          const wrap = handle.closest('.track-row-wrap');
-          const list = wrap && wrap.parentElement;
-          if (!wrap || !list) return;
-          e.preventDefault();
-          let startY = e.clientY;
-          wrap.classList.add('is-reordering');
-
+      let dragging = false; let pressTimer = null; let swallowUntil = 0;
+      const cancelPress = () => { clearTimeout(pressTimer); pressTimer = null; };
+      const canDrag = (wrap) => !!wrap && !!wrap.parentElement && state.tab !== 'search';
+      function startDrag(wrap, y) {
+        const list = wrap.parentElement;
+        let startY = y;
+        dragging = true;
+        wrap.classList.add('is-reordering');
           const scroller = document.getElementById('main');
+          let lastY = y;
           const onMove = (ev) => {
+            lastY = ev.clientY;
             const box = scroller.getBoundingClientRect();
             const step = ev.clientY < box.top + 60 ? -14 : ev.clientY > box.bottom - 90 ? 14 : 0;
             if (step) { const before = scroller.scrollTop; scroller.scrollTop += step; startY -= scroller.scrollTop - before; }
@@ -3354,6 +3354,9 @@
             if (footer) list.insertBefore(wrap, footer); else list.appendChild(wrap);
           };
           const onUp = () => {
+            clearInterval(autoScroll);
+            dragging = false;
+            swallowUntil = Date.now() + 400;
             document.removeEventListener('pointermove', onMove);
             document.removeEventListener('pointerup', onUp);
             document.removeEventListener('pointercancel', onUp);
@@ -3381,6 +3384,25 @@
           document.addEventListener('pointermove', onMove);
           document.addEventListener('pointerup', onUp);
           document.addEventListener('pointercancel', onUp);
+          // 가장자리에서는 손가락을 멈춰도 계속 스크롤
+          const autoScroll = setInterval(() => { if (Math.abs(lastY - y) > 10) onMove({ clientY: lastY }); }, 30);
+      }
+      // 끄는 동안 화면 스크롤·길게 누르기 메뉴·놓은 뒤의 재생을 막음
+      document.addEventListener('touchmove', (e) => { if (dragging) e.preventDefault(); }, { passive: false });
+      document.addEventListener('contextmenu', (e) => { if (e.target.closest('.track-row')) e.preventDefault(); });
+      document.addEventListener('click', (e) => {
+        if (Date.now() < swallowUntil && e.target.closest('.track-row-wrap')) { e.stopPropagation(); e.preventDefault(); }
+      }, true);
+      document.addEventListener('pointerup', cancelPress);
+      document.addEventListener('pointercancel', cancelPress);
+
+      document.addEventListener('pointerdown', (e) => {
+        cancelPress();
+        if (dragging || e.button > 0) return;
+        const handle = e.target.closest('.track-drag-handle');
+        if (handle) {
+          const wrap = handle.closest('.track-row-wrap');
+          if (canDrag(wrap)) { e.preventDefault(); startDrag(wrap, e.clientY); }
           return;
         }
 
@@ -3391,11 +3413,21 @@
         });
         activeRow = row; sx = e.clientX; sy = e.clientY; dx = 0; lock = null;
         row.style.transition = 'none';
+        const wrap = row.closest('.track-row-wrap');
+        if (canDrag(wrap) && !row.classList.contains('is-swiped')) {
+          const y = e.clientY;
+          pressTimer = setTimeout(() => {
+            activeRow = null;
+            if (navigator.vibrate) navigator.vibrate(30);
+            startDrag(wrap, y);
+          }, 400);
+        }
       });
 
       document.addEventListener('pointermove', (e) => {
         if (!activeRow) return;
         const mx = e.clientX - sx, my = e.clientY - sy;
+        if (Math.abs(mx) > 8 || Math.abs(my) > 8) cancelPress();
         if (!lock && (Math.abs(mx) > 8 || Math.abs(my) > 8)) {
           lock = Math.abs(mx) > Math.abs(my) ? 'h' : 'v';
         }

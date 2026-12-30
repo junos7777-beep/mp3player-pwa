@@ -1432,3 +1432,5 @@ html[data-theme="light"] .collage-lg { box-shadow: 0 14px 34px rgba(24, 24, 27, 
 .x-list label[hidden] { display: none; }
 #saveBar { position: fixed; top: calc(8px + env(safe-area-inset-top)); left: 50%; transform: translateX(-50%); z-index: 80; padding: 6px 14px; border-radius: 99px; background: #333; color: #fff; font-size: 13px; pointer-events: none; white-space: nowrap; }
 #saveBar[hidden] { display: none; }
+
+.track-row { user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
