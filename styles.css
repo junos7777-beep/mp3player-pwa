@@ -1418,3 +1418,6 @@ html[data-theme="light"] .collage-lg { box-shadow: 0 14px 34px rgba(24, 24, 27, 
 .np-sheet.is-dragging { will-change: transform; }
 .np-header,
 .np-sheet .sheet-grabber { touch-action: none; }
+
+/* v1.0.4: 화면 밖 곡은 그리기 생략 */
+.track-row-wrap { content-visibility: auto; contain-intrinsic-size: auto 60px; }

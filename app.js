@@ -286,7 +286,14 @@
   const audioEl = $('#audioEl');
 
   /* ───────────────────────── 5. 데이터 접근 헬퍼 ───────────────────────── */
-  function trackByID(id) { return state.tracks.find((t) => t.id === id) || null; }
+  let idCache = { arr: null, len: -1, map: null };
+  function trackByID(id) {
+    const a = state.tracks;
+    if (idCache.arr !== a || idCache.len !== a.length) idCache = { arr: a, len: a.length, map: new Map(a.map((t) => [t.id, t])) };
+    return idCache.map.get(id) || null;
+  }
+  /* 아직 저장 중인 파일: 저장을 기다리지 않고 바로 재생 */
+  const pendingFiles = new Map();
   function currentTrack() { return state.currentTrackID ? trackByID(state.currentTrackID) : null; }
   function playlistByID(id) { return state.playlists.find((p) => p.id === id) || null; }
   function defaultPlaylist(name) {
@@ -543,8 +550,11 @@
   }
 
   /* Blob/File을 ArrayBuffer로 읽기 (구형 사파리 호환 FileReader 폴백) */
-  function readHeadBuffer(file) {
-    const slice = file.slice(0, Math.min(file.size || file.length || 0, 3 * 1024 * 1024));
+  async function readHeadBuffer(file) {
+    const h = new Uint8Array(await file.slice(0, 10).arrayBuffer());
+    const hasTag = h[0] === 0x49 && h[1] === 0x44 && h[2] === 0x33;
+    const tagSize = hasTag ? 10 + ((h[6] & 127) << 21 | (h[7] & 127) << 14 | (h[8] & 127) << 7 | (h[9] & 127)) : 10;
+    const slice = file.slice(0, Math.min(file.size, tagSize, 3 * 1024 * 1024));
     if (slice && typeof slice.arrayBuffer === 'function') return slice.arrayBuffer();
     return new Promise((resolve, reject) => {
       try {
@@ -849,7 +859,8 @@
     updateMediaSession();
 
     let rec = null;
-    try { rec = await idbGet(track.id); } catch (e) { rec = null; }
+    if (pendingFiles.has(track.id)) rec = { blob: pendingFiles.get(track.id) };
+    else { try { rec = await idbGet(track.id); } catch (e) { rec = null; } }
     if (seq !== playRequestSeq) return;
     // v1.0.3: 방금 추가되어 아직 IndexedDB 저장 중인 곡이면 저장 완료를 기다린 뒤 다시 조회
     if (!rec || !rec.blob) {
@@ -1624,20 +1635,24 @@
 
     let added = 0; let skipped = 0; let addedToPlaylist = 0;
     const jobs = [];
-    const existingKeys = new Set(
-      state.tracks.filter((t) => t.kind === 'local').map((t) => `${t.fileName}|${t.size == null ? '' : t.size}`)
-    );
+    const byName = new Map();
+    state.tracks.forEach((t) => { if (t.kind === 'local') { if (!byName.has(t.fileName)) byName.set(t.fileName, []); byName.get(t.fileName).push(t); } });
+    const pl = targetPlaylistID ? playlistByID(targetPlaylistID) : null;
+    const inPl = new Set(pl ? pl.trackIDs : []);
+    const attach = (id) => {
+      if (!pl || inPl.has(id)) return false;
+      inPl.add(id); pl.trackIDs.push(id); pl.updatedAt = new Date().toISOString();
+      return true;
+    };
 
-    // 1. 경량 트랙 객체를 즉시 목록에 추가 (체감 지연 최소화)
     for (const file of files) {
-      const key = `${file.name}|${file.size}`;
-      const dup = state.tracks.find((t) => t.kind === 'local' && t.fileName === file.name && (t.size == null || t.size === file.size));
-      if (dup || existingKeys.has(key)) {
-        if (dup && targetPlaylistID && attachToPlaylist(dup.id, targetPlaylistID, true)) addedToPlaylist++;
+      const same = byName.get(file.name) || [];
+      const dup = same.find((t) => t.size == null || t.size === file.size);
+      if (dup) {
+        if (attach(dup.id)) addedToPlaylist++;
         skipped++;
         continue;
       }
-      existingKeys.add(key);
 
       const id = uuid();
       const track = {
@@ -1653,8 +1668,10 @@
         size: file.size
       };
       state.tracks.push(track);
+      byName.set(file.name, same.concat(track));
+      pendingFiles.set(id, file);
       state.activeQueueIDs.push(id);
-      if (targetPlaylistID && attachToPlaylist(id, targetPlaylistID, true)) addedToPlaylist++;
+      if (attach(id)) addedToPlaylist++;
       jobs.push({ file, track, putDone: registerPendingTrackPut(id) });
       added++;
     }
@@ -1670,61 +1687,56 @@
       } else {
         renderAll();
       }
-      showToast(skipped > 0 ? `${added}곡 즉시 추가 (중복 ${skipped}곡 제외, 정보 분석 중...)` : `${added}곡 즉시 추가 (정보 분석 중...)`);
+      showToast(skipped > 0 ? `${added}곡 즉시 추가 (중복 ${skipped}곡 제외, 저장 중, 앱을 닫지 마세요)` : `${added}곡 즉시 추가 (저장 중, 앱을 닫지 마세요)`);
 
-      // 2. IndexedDB 저장 + ID3/길이 추출을 동시성 4로 백그라운드 병렬 처리
-      let cursor = 0;
-      const worker = async () => {
-        while (cursor < jobs.length) {
-          const job = jobs[cursor++];
-          const { file, track } = job;
-          try {
-            let meta = null;
-            try { meta = parseID3(await readHeadBuffer(file)); } catch (e) { meta = null; }
-
-            const artwork = (meta && meta.picture) ? meta.picture : null;
-            if (meta && meta.title && meta.title.trim()) track.title = meta.title.trim();
-            if (meta && meta.artist && meta.artist.trim()) track.artist = meta.artist.trim();
-            track.hasArtwork = !!artwork;
-
-            // v1.0.3: 길이 추출(최대 9초 대기)보다 IndexedDB 저장을 먼저 끝내고 대기 중인 재생을 깨움
-            try {
-              await idbPut(track.id, { blob: file, artwork, addedAt: track.addedAt });
-              if (artwork) {
-                try { artworkURLs.set(track.id, URL.createObjectURL(artwork)); } catch (e) { /* ignore */ }
-              }
-            } catch (err) {
-              showToast(`“${file.name}” 저장 중 문제가 생겼어요.`, { duration: 3000 });
-            } finally {
-              if (job.putDone) job.putDone();
-            }
-
-            let dur = 0;
-            try {
-              const probeUrl = URL.createObjectURL(file);
-              dur = await probeDuration(probeUrl);
-              URL.revokeObjectURL(probeUrl);
-            } catch (e) { dur = 0; }
-            track.duration = Number.isFinite(dur) ? dur : 0;
-
-            // 전체 리렌더 대신 해당 행 텍스트/시간만 즉시 업데이트
-            document.querySelectorAll(`.track-row[data-track-id="${track.id}"]`).forEach((row) => {
-              const tEl = row.querySelector('.track-title');
-              const sEl = row.querySelector('.track-sub');
-              const dEl = row.querySelector('.track-time');
-              if (tEl) tEl.textContent = track.title;
-              if (sEl) sEl.textContent = `${track.artist} · ${track.folder}`;
-              if (dEl && state.currentTrackID !== track.id) dEl.textContent = fmt(track.duration);
-            });
-          } finally {
-            if (job.putDone) job.putDone();
-          }
+      // 2. 저장 + 태그 읽기 (동시 4개). 3. 길이 분석은 저장이 모두 끝난 뒤에
+      const updateRow = (track) => {
+        document.querySelectorAll(`.track-row[data-track-id="${track.id}"]`).forEach((row) => {
+          const set = (sel, v) => { const el = row.querySelector(sel); if (el) el.textContent = v; };
+          set('.track-title', track.title);
+          set('.track-sub', `${track.artist} · ${track.folder}`);
+          if (state.currentTrackID !== track.id) set('.track-time', fmt(track.duration));
+        });
+      };
+      let failed = 0;
+      const save = async ({ file, track, putDone }) => {
+        try {
+          let meta = null;
+          try { meta = parseID3(await readHeadBuffer(file)); } catch (e) { meta = null; }
+          if (!trackByID(track.id)) { pendingFiles.delete(track.id); return; }
+          const artwork = (meta && meta.picture) || null;
+          if (meta && meta.title && meta.title.trim()) track.title = meta.title.trim();
+          if (meta && meta.artist && meta.artist.trim()) track.artist = meta.artist.trim();
+          await idbPut(track.id, { blob: file, artwork, addedAt: track.addedAt });
+          if (!trackByID(track.id)) await idbDelete(track.id);
+          pendingFiles.delete(track.id);
+          if (artwork) { track.hasArtwork = true; artworkURLs.set(track.id, URL.createObjectURL(artwork)); }
+          updateRow(track);
+        } catch (err) {
+          failed++;
+        } finally {
+          putDone();
         }
       };
-      Promise.all(Array.from({ length: Math.min(4, jobs.length) }, worker)).then(() => {
+      const runPool = async (size, fn) => {
+        let cursor = 0;
+        const worker = async () => { while (cursor < jobs.length) await fn(jobs[cursor++]); };
+        await Promise.all(Array.from({ length: Math.min(size, jobs.length) }, worker));
+      };
+      (async () => {
+        await runPool(4, save);
         saveTracks();
         renderAll();
-      });
+        showToast(failed ? `${failed}곡 저장 실패 (저장 공간을 확인해 주세요)` : `${added}곡 저장 완료`);
+        await runPool(2, async ({ file, track }) => {
+          if (!trackByID(track.id) || track.duration > 0) return;
+          const url = URL.createObjectURL(file);
+          track.duration = await probeDuration(url);
+          URL.revokeObjectURL(url);
+          updateRow(track);
+        });
+        saveTracks();
+      })();
     } else if (skipped > 0) {
       if (targetPlaylistID && addedToPlaylist > 0) recordListAdd('playlist', addedToPlaylist, targetPlaylistID);
       savePlaylists();
@@ -2013,7 +2025,7 @@
     } else if (list.length === 0) {
       trackEl.innerHTML = `<p class="empty-note" style="text-align:center;padding:28px 16px;">“${esc(state.searchText.trim())}”에 맞는 곡이 없어요.</p>`;
     } else {
-      trackEl.innerHTML = rowsHTML(queueIDs, null, tab === 'library' ? 'library' : null) + listSummaryHTML('library', state.tracks.length);
+      trackEl.innerHTML = rowsHTML(queueIDs, null, isSearch ? null : 'library') + listSummaryHTML('library', state.tracks.length);
     }
   }
 
@@ -3065,7 +3077,16 @@
           const pid = actionEl.dataset.playlistId || null;
           if (moveTrackByStep(tid, action === 'moveUp' ? -1 : 1, pid)) {
             state.reorder = { key: reorderKey(pid), trackID: tid };
-            renderAll();
+            const wrap = actionEl.closest('.track-row-wrap');
+            const up = action === 'moveUp';
+            const other = up ? wrap.previousElementSibling : wrap.nextElementSibling;
+            if (other && other.classList.contains('track-row-wrap')) {
+              other[up ? 'before' : 'after'](wrap);
+              const isEdge = (el) => !el || !el.classList.contains('track-row-wrap');
+              wrap.querySelector('[data-action="moveUp"]').disabled = isEdge(wrap.previousElementSibling);
+              wrap.querySelector('[data-action="moveDown"]').disabled = isEdge(wrap.nextElementSibling);
+              wrap.scrollIntoView({ block: 'nearest' });
+            } else renderAll();
           }
           return;
         }
@@ -3085,7 +3106,7 @@
         let reorderPid = null; let canReorder = false;
         if (qkind === 'pd' && state.selectedPlaylistID && playlistByID(state.selectedPlaylistID)) {
           canReorder = true; reorderPid = state.selectedPlaylistID;
-        } else if (qkind === 'cv' && state.tab === 'library') {
+        } else if (qkind === 'cv' && state.tab !== 'search') {
           canReorder = true; reorderPid = null;
         }
         state.reorder = canReorder ? { key: reorderKey(reorderPid), trackID: row.dataset.trackId } : null;
@@ -3623,7 +3644,6 @@
 
     try { await openDB(); } catch (e) { /* IndexedDB 없이도 UI는 동작 */ }
     await loadAllState();
-    await loadAllArtworkURLs();
 
     // manifest shortcuts 해시 (#library, #search …)
     const h = (location.hash || '').replace('#', '');
@@ -3632,6 +3652,7 @@
     applyTheme(state.themePref);
     renderAll();
     if (currentTrack()) updateMediaSession();
+    loadAllArtworkURLs().then(() => { if (artworkURLs.size) renderAll(); });
 
     registerServiceWorker();
     requestPersistentStorage();
