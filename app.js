@@ -11,7 +11,7 @@
   'use strict';
 
   /* ───────────────────────── 1. 상수 ───────────────────────── */
-  const APP_VERSION = '1.0.7';
+  const APP_VERSION = '1.0.8';
 
   const KEYS = {
     tracks: 'SavedTracks_v1',
@@ -29,7 +29,8 @@
     listSummary: 'ListSummary_v1',
     // v1.0.7 확장 키
     windowSize: 'WindowSize_v1',
-    session: 'PlaybackSession_v1'
+    session: 'PlaybackSession_v1',
+    claim: 'PlaybackClaim_v1'
   };
   const ALL_STORAGE_KEYS = Object.values(KEYS);
 
@@ -416,17 +417,20 @@
     lsSetJSON(KEYS.recent, state.recentTrackIDs);
     if (state.currentTrackID) lsSet(KEYS.current, state.currentTrackID);
     else lsRemove(KEYS.current);
-    // v1.0.7: 다시 열었을 때 실제로 재생 중이 아닌데 '재생 중'으로 거짓 표시되지 않도록
-    // 실제 오디오/YouTube 상태를 기준으로만 isPlaying을 기록합니다.
+    // 재생 중에는 실제 위치와 재생 여부를 남깁니다. 오디오가 아직 안 붙었으면
+    // 화면 상태(state)를 쓰고, 위치가 비정상적으로 0으로 읽히면 직전 위치를 유지합니다.
     const actual = getActualPlaybackState();
+    const live = readLivePlaybackSample(actual);
     lsSetJSON(KEYS.session, {
       trackID: state.currentTrackID || null,
-      isPlaying: !!(state.currentTrackID && actual.playing),
-      currentTime: Math.max(0, Number(actual.currentTime) || 0),
-      duration: Math.max(0, Number(actual.duration) || 0),
+      isPlaying: !!(state.currentTrackID && live.playing),
+      currentTime: live.currentTime,
+      duration: live.duration,
       playbackRate: state.playbackRate,
-      savedAt: Date.now()
+      savedAt: Date.now(),
+      ctxId: sync.ctxId
     });
+    writePlaybackClaim(live.playing);
   }
   /* v1.0.7: 저장된 재생 세션을 읽되, 새 컨텍스트에서는 실제 재생이 없으므로 isPlaying은 항상 false로 시작합니다. */
   function loadSessionSnapshot() {
@@ -440,8 +444,91 @@
       currentTime: Math.max(0, Number(snap.currentTime) || 0),
       duration: Math.max(0, Number(snap.duration) || 0),
       playbackRate: (Number.isFinite(rate) && rate >= RATE_MIN && rate <= RATE_MAX) ? Math.round(rate * 20) / 20 : null,
-      savedAt: Number(snap.savedAt) || 0
+      savedAt: Number(snap.savedAt) || 0,
+      ctxId: snap.ctxId ? String(snap.ctxId) : null
     };
+  }
+
+  const LIVE_RESUME_MAX_MS = 6 * 60 * 60 * 1000;
+  const launchResume = { wanted: false, finished: false, savedAt: 0 };
+  let lastGoodPlaybackTime = 0;
+  let lastSessionSaveAt = 0;
+  let userPausedPlayback = false;
+  let backgroundInterrupted = false;
+  let foregroundRecoverTimer = null;
+
+  function restoredLiveTime(snap, fallbackTime, duration) {
+    const rate = (snap && snap.playbackRate) || state.playbackRate || 1;
+    let time = Math.max(0, Number(fallbackTime) || 0, Number(snap && snap.currentTime) || 0);
+    const dur = Math.max(0, Number(duration) || 0);
+    let finished = false;
+    if (snap && snap.savedIsPlaying && snap.savedAt) {
+      const elapsedMs = Date.now() - snap.savedAt;
+      if (elapsedMs > 0 && elapsedMs < LIVE_RESUME_MAX_MS) {
+        time += (elapsedMs / 1000) * rate;
+      }
+    }
+    if (dur > 0 && time >= dur - 0.35) {
+      time = dur;
+      finished = !!(snap && snap.savedIsPlaying);
+    } else if (dur > 0) {
+      time = Math.min(time, dur);
+    }
+    return { time: Math.max(0, time), duration: dur, finished };
+  }
+
+  function readLivePlaybackSample(actual) {
+    const sample = actual || getActualPlaybackState();
+    let playing = !!sample.playing;
+    let currentTime = Math.max(0, Number(sample.currentTime) || 0);
+    let duration = Math.max(0, Number(sample.duration) || state.duration || 0);
+    if (isFollower()) {
+      playing = !!state.isPlaying;
+      currentTime = Math.max(0, Number(state.currentTime) || 0);
+      duration = Math.max(duration, Number(state.duration) || 0);
+    } else if (!sample.hasSrc && !state.ytActive) {
+      playing = !!state.isPlaying;
+      currentTime = Math.max(currentTime, Number(state.currentTime) || 0);
+    }
+    // iOS가 백그라운드에서 currentTime을 0으로 되돌리는 경우가 있어, 재생 중 급락은 버립니다.
+    if (playing && currentTime < 0.45 && lastGoodPlaybackTime > 2 && !(duration > 0 && lastGoodPlaybackTime >= duration - 1.5)) {
+      currentTime = lastGoodPlaybackTime;
+    }
+    if (currentTime > 0.45) lastGoodPlaybackTime = currentTime;
+    if (!playing && currentTime > 0.45) lastGoodPlaybackTime = currentTime;
+    return { playing, currentTime, duration };
+  }
+
+  function writePlaybackClaim(playing) {
+    if (!state.currentTrackID) {
+      const cur = lsGetJSON(KEYS.claim, null);
+      if (cur && cur.ctxId === sync.ctxId) lsRemove(KEYS.claim);
+      return;
+    }
+    if (isFollower()) return;
+    lsSetJSON(KEYS.claim, {
+      ctxId: sync.ctxId,
+      trackID: state.currentTrackID,
+      playing: !!playing,
+      at: Date.now()
+    });
+  }
+
+  function foreignPlaybackClaim() {
+    const claim = lsGetJSON(KEYS.claim, null);
+    if (!claim || !claim.ctxId || claim.ctxId === sync.ctxId) return null;
+    const age = Date.now() - (Number(claim.at) || 0);
+    if (!(age >= 0) || age > LIVE_RESUME_MAX_MS) return null;
+    claim.age = age;
+    claim.fresh = age <= 4000;
+    return claim;
+  }
+
+  function saveLiveSession(force) {
+    const now = Date.now();
+    if (!force && now - lastSessionSaveAt < 1000) return;
+    lastSessionSaveAt = now;
+    saveSessionState();
   }
 
   /* 목록 맨 밑 요약(직전 추가 건수 + 총 곡수) — 보관함과 플레이리스트별로 마지막 추가 결과를 기억 */
@@ -557,14 +644,21 @@
           state.currentTime = Math.min(entry.time || 0, ct.duration || entry.time || 0);
         }
       }
-      // v1.0.7: 저장된 세션 스냅샷은 위치만 참고하고, 새 창에서는 절대 isPlaying=true로 시작하지 않습니다.
-      // (다른 창/탭에서 실제 재생 중이면 동기화 계층이 SYNC_REQUEST로 확인해 그때만 true로 미러링합니다.)
+      // 위치는 저장된 세션·폴더 진도 중 더 앞선 값을 쓰고, 백그라운드에서 재생이 이어졌으면
+      // 저장 시각 이후 흐른 시간만큼 앞으로 당깁니다. 실제 재생 연결은 실행 직후 재접속에서 합니다.
       const snap = loadSessionSnapshot();
       state.isPlaying = false;
+      launchResume.wanted = false;
+      launchResume.finished = false;
       if (snap) {
         if (snap.playbackRate != null) state.playbackRate = snap.playbackRate;
-        if (snap.trackID && snap.trackID === state.currentTrackID && !(state.currentTime > 0) && snap.currentTime > 0) {
-          state.currentTime = state.duration > 0 ? Math.min(snap.currentTime, state.duration) : snap.currentTime;
+        if (snap.trackID && snap.trackID === state.currentTrackID) {
+          const restored = restoredLiveTime(snap, state.currentTime, state.duration || snap.duration || 0);
+          state.currentTime = restored.time;
+          if (restored.duration > 0) state.duration = restored.duration;
+          launchResume.wanted = !!snap.savedIsPlaying && !restored.finished;
+          launchResume.finished = !!restored.finished;
+          launchResume.savedAt = snap.savedAt;
         }
       }
     })();
@@ -781,7 +875,7 @@
     let dur = state.duration || 0;
     let ended = false;
     try {
-      hasSrc = !!(audioEl && audioEl.src && state.audioReady);
+      hasSrc = !!(audioEl && audioEl.src && (state.audioReady || audioEl.readyState >= 1 || !audioEl.paused));
       if (hasSrc) {
         playing = !audioEl.paused && !audioEl.ended;
         ended = !!audioEl.ended;
@@ -807,10 +901,12 @@
       if (state.isPlaying) startTicker(); else stopTicker();
       if (actual.playing) syncYouTubeMeta();
     } else {
+      if (actual.hasSrc) state.audioReady = true;
       state.isPlaying = !!(actual.playing && state.currentTrackID);
       if (actual.hasSrc) {
         if (actual.duration > 0) state.duration = actual.duration;
-        if (!state.dragging) state.currentTime = clamp(actual.currentTime || 0, 0, state.duration || actual.currentTime || 0);
+        const sample = readLivePlaybackSample(actual);
+        if (!state.dragging) state.currentTime = clamp(sample.currentTime || 0, 0, state.duration || sample.currentTime || 0);
       }
       if (state.isPlaying) startTicker(); else stopTicker();
     }
@@ -875,6 +971,7 @@
       state.currentTime = state.abStart;
     }
     persistProgress(false);
+    saveLiveSession(false);
     updateTimeUI();
     if (Date.now() - lastPosStateAt > 900) {
       lastPosStateAt = Date.now();
@@ -901,11 +998,18 @@
 
   function getResumeTime(track) {
     const entry = state.folderProgress[progressKey(track)];
-    if (!entry) return 0;
-    if (entry.duration > 0 && entry.time >= entry.duration - 2) return 0; // 끝 부분은 처음부터
-    if (track.kind === 'local' && entry.trackID && entry.trackID !== track.id) return 0; // 다른 곡에서 남은 폴더 진도는 이어붙이지 않음
     const d = track.duration || state.duration || 0;
-    const t = Math.max(0, Number(entry.time) || 0);
+    let t = 0;
+    if (entry && !(track.kind === 'local' && entry.trackID && entry.trackID !== track.id)) {
+      t = Math.max(0, Number(entry.time) || 0);
+    }
+    const snap = loadSessionSnapshot();
+    if (snap && snap.trackID === track.id && !snap.savedIsPlaying) {
+      t = Math.max(t, snap.currentTime || 0);
+    }
+    if (state.currentTrackID === track.id && state.currentTime > t) t = state.currentTime;
+    if (snap && snap.trackID === track.id && snap.savedIsPlaying && d > 0 && state.currentTime >= d - 0.35) return 0;
+    if (d > 0 && t >= d - 2) return 0; // 끝 부분은 처음부터
     return d > 0 ? Math.min(t, Math.max(0, d - 1)) : t;
   }
 
@@ -989,7 +1093,7 @@
     state.isPlaying = false;
     stopTicker();
     state.currentTrackID = track.id;
-    state.currentTime = 0;
+    state.currentTime = pendingLocalStart != null ? Math.max(0, pendingLocalStart) : 0;
     state.duration = track.duration || 0;
     state.audioReady = false;
     loadABRegion(track);
@@ -1108,10 +1212,13 @@
       return;
     }
     if (!audioEl.src || !state.audioReady) {
+      userPausedPlayback = false;
+      pendingLocalStart = state.currentTime || getResumeTime(t);
       playTrack(t.id, state.activeQueueIDs.length ? state.activeQueueIDs : allQueueIDs(), true);
       return;
     }
     if (!audioEl.paused && !audioEl.ended) {
+      userPausedPlayback = true;
       state.isPlaying = false;
       pauseLocalAudio();
       stopTicker();
@@ -1119,6 +1226,7 @@
       renderAll();
       updateMediaSession();
     } else {
+      userPausedPlayback = false;
       applyAudioRate();
       state.isPlaying = true;
       startTicker();
@@ -1562,7 +1670,7 @@
         togglePlay();
       }
     });
-    set('pause', () => { if (state.isPlaying) togglePlay(); });
+    set('pause', () => { userPausedPlayback = true; if (state.isPlaying) togglePlay(); });
     set('stop', () => { if (state.isPlaying) togglePlay(); persistProgress(true); });
     set('previoustrack', () => prevTrack());
     set('nexttrack', () => nextTrack(true));
@@ -1689,8 +1797,8 @@
       const raw = lsGet(SYNC_LS_KEY);
       if (raw) { try { m = JSON.parse(raw); } catch (e) { m = null; } }
       const age = m ? Date.now() - (Number(m.at) || 0) : Infinity;
-      const usable = !!(m && m.type === 'STATE' && m.from !== sync.ctxId && age <= SYNC_STALE_MS);
-      if (!usable) { reconcileWithActualPlayback(); return; }
+      const usable = !!(m && m.type === 'STATE' && m.from !== sync.ctxId && (age <= SYNC_STALE_MS || (m.isPlaying && age <= LIVE_RESUME_MAX_MS)));
+      if (!usable) { adoptPlaybackAfterOwnerSilence(null); return; }
       if (!sync.channel) {
         // BroadcastChannel 미지원 환경: 신선한 미러를 사용하고 생존 확인
         handleSyncMessage(m);
@@ -1703,13 +1811,57 @@
       postSyncMessage({ id: uuid(), type: 'CMD', from: sync.ctxId, to: target, cmd: 'ping', at: Date.now() }, false);
       setTimeout(() => {
         if (sync.stateSeq > seqAtPing) return; // 소유자가 살아서 STATE를 보내옴
-        reconcileWithActualPlayback();
+        adoptPlaybackAfterOwnerSilence(m);
       }, 700);
     }, 220);
     // 2) 응답이 없으면 실제(로컬) 상태 기준으로 정리 (거짓 '재생 중' 방지)
     setTimeout(() => {
-      if (!sync.remote && !isSyncOwner()) reconcileWithActualPlayback();
+      if (!sync.remote && !isSyncOwner()) adoptPlaybackAfterOwnerSilence(null);
     }, 450);
+  }
+
+  /** 소유자 화면이 백그라운드에서 멈춰 응답하지 않아도, 마지막 재생 상태부터 시간을 이어서 보여 줍니다. */
+  function followExtrapolatedRemote(msg) {
+    if (!msg || !msg.trackID || isSyncOwner()) return;
+    if (localAudioActuallyPlaying()) return;
+    handleRemoteSyncState(msg);
+    launchResume.wanted = false;
+  }
+
+  let adoptInFlight = false;
+  async function adoptPlaybackAfterOwnerSilence(mirror) {
+    if (adoptInFlight) return;
+    adoptInFlight = true;
+    try {
+      if (isFollower() || isSyncOwner() || localAudioActuallyPlaying()) return;
+      const others = await countOtherAppClients();
+      const claim = foreignPlaybackClaim();
+      if (others > 0 && mirror && mirror.isPlaying && mirror.trackID) {
+        followExtrapolatedRemote(mirror);
+        return;
+      }
+      if (others > 0) {
+        const snap = loadSessionSnapshot();
+        if (claim && claim.playing && snap && snap.trackID) {
+          followExtrapolatedRemote({
+            type: 'STATE',
+            from: claim.ctxId,
+            ownerId: claim.ctxId,
+            trackID: snap.trackID,
+            isPlaying: true,
+            currentTime: snap.currentTime,
+            duration: snap.duration || state.duration,
+            playbackRate: snap.playbackRate || state.playbackRate,
+            at: snap.savedAt || Date.now()
+          });
+          return;
+        }
+      }
+      reconcileWithActualPlayback();
+      await resumeLaunchPlaybackIfNeeded();
+    } finally {
+      adoptInFlight = false;
+    }
   }
 
   /** 미러(팔로워) 상태의 소유자가 정말 살아있는지 확인합니다. 무응답이면 죽은 컨텍스트로 보고 로컬(정지) 상태로 복귀. */
@@ -1721,6 +1873,15 @@
     setTimeout(() => {
       if (sync.ownerId !== target) return;
       if (sync.stateSeq > seqAtProbe) return; // 소유자 생존 확인됨(STATE 수신)
+      // 백그라운드에서 소유자 스크립트가 멈춰도 소리는 계속될 수 있습니다. 바로 정지 화면으로 되돌리지 않고
+      // 마지막 재생 위치를 벽시계로 이어서 보여 준 뒤, 조작이 오면 그때 이 화면이 재생을 이어받습니다.
+      if (sync.remote && sync.remote.isPlaying) {
+        state.isPlaying = true;
+        startTicker();
+        renderAll();
+        updateMediaSession();
+        return;
+      }
       sync.ownerId = null;
       sync.remote = null;
       sync.lastRemoteAt = 0;
@@ -1782,6 +1943,7 @@
     sync.remote = msg;
     sync.lastRemoteAt = Date.now();
     sync.stateSeq++;
+    launchResume.wanted = false;
     applyRemoteState(msg);
   }
 
@@ -1840,6 +2002,14 @@
     const at = Number(r.at) || Date.now();
     const elapsed = Math.max(0, (Date.now() - at) / 1000);
     let t = Math.max(0, Number(r.currentTime) || 0) + elapsed * (Number(r.playbackRate) || state.playbackRate || 1);
+    if (state.duration > 0 && t >= state.duration - 0.2) {
+      state.currentTime = state.duration;
+      state.isPlaying = false;
+      stopTicker();
+      updateTimeUI();
+      updateMediaSession();
+      return;
+    }
     if (state.duration > 0) t = Math.min(t, state.duration);
     if (!state.dragging) state.currentTime = t;
     updateTimeUI();
@@ -1947,10 +2117,12 @@
       if (m) handleSyncMessage(m);
     });
     sync.heartbeatTimer = setInterval(() => {
+      if (yieldToNewerClaim()) return;
       if (isFollower()) return;
       if (!localAudioActive()) return;
       const gap = state.isPlaying ? SYNC_HEARTBEAT_MS - 150 : 2800;
       if (Date.now() - sync.lastSentAt >= gap) broadcastSyncState(true);
+      if (state.isPlaying) saveLiveSession(false);
     }, 500);
     requestSyncState();
   }
@@ -4107,6 +4279,7 @@
     });
     audioEl.addEventListener('playing', () => {
       if (state.ytActive || sync.applyingRemote || isFollower()) return;
+      backgroundInterrupted = false;
       state.isPlaying = true;
       state.audioReady = true;
       startTicker();
@@ -4118,6 +4291,7 @@
       if (state.ytActive || sync.applyingRemote) return;
       // 실제로 멈춘 게 아니라 트랙 전환을 위해 잠시 멈춘 경우는 건너뜁니다.
       if (!audioEl.paused) return;
+      if (document.hidden && !userPausedPlayback) backgroundInterrupted = true;
       if (!state.isPlaying) return;
       state.isPlaying = false;
       if (!state.dragging) state.currentTime = Number(audioEl.currentTime) || state.currentTime;
@@ -4220,9 +4394,142 @@
 
   let ytRecoverAttempted = false;
   let lastForegroundSyncAt = 0;
+  function countOtherAppClients() {
+    return new Promise((resolve) => {
+      const sw = navigator.serviceWorker && navigator.serviceWorker.controller;
+      if (!sw) { resolve(0); return; }
+      let settled = false;
+      const finish = (n) => { if (settled) return; settled = true; resolve(n); };
+      const timer = setTimeout(() => finish(0), 500);
+      const channel = new MessageChannel();
+      channel.port1.onmessage = (ev) => {
+        clearTimeout(timer);
+        const n = ev.data && Number(ev.data.otherClients);
+        finish(Number.isFinite(n) && n > 0 ? n : 0);
+      };
+      try { sw.postMessage({ type: 'CLIENT_COUNT' }, [channel.port2]); }
+      catch (e) { clearTimeout(timer); finish(0); }
+    });
+  }
+
+  function yieldToNewerClaim() {
+    const claim = foreignPlaybackClaim();
+    if (!claim || !claim.playing || !claim.fresh) return false;
+    if (isFollower() && sync.ownerId === claim.ctxId) return false;
+    const claimAt = Number(claim.at) || 0;
+    if (claimAt + 50 < (sync.lastLocalActionAt || 0)) return false;
+    if (localAudioActuallyPlaying() || (state.ytActive && state.isPlaying)) {
+      sync.applyingRemote = true;
+      try {
+        if (state.ytActive) { ytPause(); state.ytWantedPlaying = false; }
+        else pauseLocalAudio();
+        state.isPlaying = false;
+        stopTicker();
+      } finally { sync.applyingRemote = false; }
+    }
+    sync.ownerId = claim.ctxId;
+    requestSyncState();
+    return true;
+  }
+
+  async function resumeLaunchPlaybackIfNeeded() {
+    if (!launchResume.wanted || launchResume.finished) return;
+    if (document.hidden) return;
+    if (localAudioActuallyPlaying() || (state.ytActive && getActualPlaybackState().playing)) {
+      launchResume.wanted = false;
+      reconcileWithActualPlayback();
+      return;
+    }
+    if (isFollower()) { launchResume.wanted = false; return; }
+    const others = await countOtherAppClients();
+    const claim = foreignPlaybackClaim();
+    if (others > 0 && claim && claim.playing) {
+      const snap = loadSessionSnapshot();
+      if (snap && snap.trackID) {
+        followExtrapolatedRemote({
+          type: 'STATE',
+          from: claim.ctxId,
+          ownerId: claim.ctxId,
+          trackID: snap.trackID,
+          isPlaying: true,
+          currentTime: snap.currentTime,
+          duration: snap.duration || state.duration,
+          playbackRate: snap.playbackRate || state.playbackRate,
+          at: snap.savedAt || Date.now()
+        });
+      }
+      return;
+    }
+    if (others > 0) {
+      requestSyncState();
+      return;
+    }
+    if (!launchResume.wanted) return;
+    launchResume.wanted = false;
+    const t = currentTrack();
+    if (!t) return;
+    pendingLocalStart = Math.max(0, state.currentTime || 0);
+    userPausedPlayback = false;
+    playTrack(t.id, state.activeQueueIDs.length ? state.activeQueueIDs : allQueueIDs(), true);
+  }
+
+  function recoverForegroundPlayback() {
+    if (document.hidden || isFollower() || userPausedPlayback) return;
+    if (state.ytActive) return;
+    const actual = getActualPlaybackState();
+    if (actual.playing) {
+      backgroundInterrupted = false;
+      reconcileWithActualPlayback();
+      return;
+    }
+    if (!backgroundInterrupted && !launchResume.wanted) return;
+    if (!state.currentTrackID) return;
+    if (actual.hasSrc && audioEl.paused && !audioEl.ended) {
+      const expected = Math.max(state.currentTime || 0, lastGoodPlaybackTime || 0);
+      const heard = Number(audioEl.currentTime) || 0;
+      if (expected > 1.5 && heard < 0.6) {
+        try { audioEl.currentTime = expected; } catch (e) { /* ignore */ }
+        state.currentTime = expected;
+      }
+      userPausedPlayback = false;
+      applyAudioRate();
+      const playPromise = audioEl.play();
+      if (playPromise && typeof playPromise.then === 'function') {
+        playPromise.then(() => {
+          backgroundInterrupted = false;
+          launchResume.wanted = false;
+          reconcileWithActualPlayback();
+        }).catch(() => { /* 제스처가 필요하면 재생 버튼으로 이어갑니다. */ });
+      }
+      return;
+    }
+    resumeLaunchPlaybackIfNeeded();
+  }
+
+  function scheduleForegroundRecovery() {
+    clearTimeout(foregroundRecoverTimer);
+    reconcileWithActualPlayback();
+    recoverForegroundPlayback();
+    foregroundRecoverTimer = setTimeout(() => {
+      if (document.hidden) return;
+      reconcileWithActualPlayback();
+      recoverForegroundPlayback();
+      updateTimeUI();
+      updateMediaSession();
+    }, 350);
+    setTimeout(() => {
+      if (document.hidden) return;
+      reconcileWithActualPlayback();
+      if (state.isPlaying) startTicker();
+      updateTimeUI();
+      updateMediaSession();
+    }, 900);
+  }
+
   function handleForegroundReturn() {
-    // v1.0.7: 복귀 시 실제 <audio>/YouTube 상태를 먼저 UI·state에 즉시 재동기화
+    // 복귀 시 실제 재생 위치를 UI에 다시 붙이고, 백그라운드에서 끊긴 재생은 이어서 살립니다.
     const now = Date.now();
+    if (yieldToNewerClaim()) return;
     if (isFollower()) {
       if (document.visibilityState === 'visible' && now - lastForegroundSyncAt > 400) {
         lastForegroundSyncAt = now;
@@ -4231,7 +4538,7 @@
       }
       return;
     }
-    reconcileWithActualPlayback();
+    scheduleForegroundRecovery();
     if (document.visibilityState === 'visible' && now - lastForegroundSyncAt > 400) {
       lastForegroundSyncAt = now;
       requestSyncState();
@@ -4507,6 +4814,7 @@
     bindExtras();
     initTimeline();
     setupMediaSession();
+    try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch (e) { /* ignore */ }
 
     try { await openDB(); } catch (e) { /* IndexedDB 없이도 UI는 동작 */ }
     await loadAllState();
@@ -4519,6 +4827,8 @@
     initSync();
     renderAll();
     if (currentTrack()) updateMediaSession();
+    setTimeout(() => { resumeLaunchPlaybackIfNeeded(); }, 800);
+    setTimeout(() => { resumeLaunchPlaybackIfNeeded(); }, 1800);
     loadAllArtworkURLs().then(() => { if (artworkURLs.size) renderAll(); });
 
     registerServiceWorker();

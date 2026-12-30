@@ -3,7 +3,7 @@
  * - YouTube(iframe_api, googlevideo, ytimg 등)와 모든 외부 도메인 요청은
  *   가로채지 않고 네트워크로 그대로 통과시킵니다.
  */
-const CACHE_NAME = 'mp3player-shell-v1.0.7';
+const CACHE_NAME = 'mp3player-shell-v1.0.8';
 const PRECACHE_URLS = [
   './',
   './index.html',
@@ -57,6 +57,16 @@ self.addEventListener('activate', (event) => {
 self.addEventListener('message', (event) => {
   if (event.data && event.data.type === 'SKIP_WAITING') {
     self.skipWaiting();
+    return;
+  }
+  if (event.data && event.data.type === 'CLIENT_COUNT') {
+    const port = event.ports && event.ports[0];
+    event.waitUntil((async () => {
+      const clients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+      const sourceId = event.source && event.source.id;
+      const otherClients = clients.filter((client) => client.id !== sourceId).length;
+      if (port) port.postMessage({ otherClients, total: clients.length });
+    })());
   }
 });
 
