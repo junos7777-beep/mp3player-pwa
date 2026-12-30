@@ -1337,3 +1337,84 @@ html[data-theme="light"] .collage-lg { box-shadow: 0 14px 34px rgba(24, 24, 27, 
   opacity: 0.92;
   box-shadow: 0 10px 26px rgba(0, 0, 0, 0.45);
 }
+
+/* ───────────── 목록 하단 요약(직전 추가 건수 + 총 곡수) ───────────── */
+.list-summary {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  margin: 6px 4px 2px;
+  padding: 12px 10px 10px;
+  border-top: 1px solid var(--divider);
+  color: var(--text-2);
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+.list-summary-main {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--text);
+}
+.list-summary-added { color: var(--accent); font-weight: 800; }
+.list-summary-sep { color: var(--text-3); }
+.list-summary-total { color: var(--text); }
+.list-summary-when { font-size: 11.5px; color: var(--text-3); }
+
+/* ───────────── 곡 탭 시 열리는 위/아래 순번 이동 버튼 ───────────── */
+.track-reorder {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 8px 10px 8px;
+  background: var(--bg-elev, #141417);
+}
+.reorder-btn {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 44px;
+  padding: 0 10px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 13.5px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  white-space: nowrap;
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+.reorder-btn:active:not(:disabled) { background: var(--row-current); transform: scale(0.985); }
+.reorder-btn:disabled { opacity: 0.32; cursor: default; }
+.reorder-close {
+  flex: none;
+  width: 44px;
+  height: 44px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-2);
+  font-size: 15px;
+  font-weight: 700;
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+.reorder-close:active { background: var(--surface); }
+
+/* ───────────── 지금 재생 중 시트 스와이프 피드백 ───────────── */
+.np-sheet.is-dragging { will-change: transform; }
+.np-header,
+.np-sheet .sheet-grabber { touch-action: none; }

@@ -25,7 +25,8 @@
     // PWA 확장 키
     theme: 'Theme_v1',
     bannerDismissed: 'InstallBannerDismissed_v1',
-    lastUpdated: 'LastUpdated_v1'
+    lastUpdated: 'LastUpdated_v1',
+    listSummary: 'ListSummary_v1'
   };
   const ALL_STORAGE_KEYS = Object.values(KEYS);
 
@@ -89,6 +90,20 @@
     const days = Math.floor(hours / 24);
     if (days < 30) return `${days}일 전 업데이트됨`;
     return `${d.getMonth() + 1}월 ${d.getDate()}일 업데이트됨`;
+  }
+  function relShortLabel(iso) {
+    const d = new Date(iso);
+    const t = d.getTime();
+    if (!Number.isFinite(t)) return '';
+    const sec = Math.max(0, Math.floor((Date.now() - t) / 1000));
+    if (sec < 60) return '방금 전';
+    const mins = Math.floor(sec / 60);
+    if (mins < 60) return `${mins}분 전`;
+    const hours = Math.floor(mins / 60);
+    if (hours < 24) return `${hours}시간 전`;
+    const days = Math.floor(hours / 24);
+    if (days < 30) return `${days}일 전`;
+    return `${d.getMonth() + 1}월 ${d.getDate()}일`;
   }
   function arraysEqual(a, b) {
     if (!a || !b || a.length !== b.length) return false;
@@ -247,7 +262,9 @@
     pendingPickerTarget: null,
     assignTrackID: null,
     ytTargetPlaylistID: null,
-    actionContext: null
+    actionContext: null,
+    // 순번 이동 컨트롤이 열린 곡: { key: 'library' | 'pl:<playlistID>', trackID }
+    reorder: null
   };
 
   const artworkURLs = new Map(); // trackID(local) -> objectURL
@@ -345,8 +362,46 @@
     else lsRemove(KEYS.current);
   }
 
+  /* 목록 맨 밑 요약(직전 추가 건수 + 총 곡수) — 보관함과 플레이리스트별로 마지막 추가 결과를 기억 */
+  const listSummary = { library: { added: 0, at: null }, playlists: {} };
+
+  function normalizeSummaryEntry(e) {
+    if (!e || typeof e !== 'object') return { added: 0, at: null };
+    return {
+      added: Math.max(0, Math.floor(Number(e.added) || 0)),
+      at: (typeof e.at === 'string' && e.at) ? e.at : null
+    };
+  }
+  function loadListSummary() {
+    listSummary.library = { added: 0, at: null };
+    listSummary.playlists = {};
+    const raw = lsGetJSON(KEYS.listSummary, null);
+    if (!raw || typeof raw !== 'object') return;
+    listSummary.library = normalizeSummaryEntry(raw.library);
+    if (raw.playlists && typeof raw.playlists === 'object') {
+      for (const id of Object.keys(raw.playlists)) {
+        listSummary.playlists[id] = normalizeSummaryEntry(raw.playlists[id]);
+      }
+    }
+  }
+  function saveListSummary() { lsSetJSON(KEYS.listSummary, listSummary); }
+  /* 직전 추가 1회분의 건수를 기록(누적하지 않고 마지막 추가 결과로 대체) */
+  function recordListAdd(kind, addedCount, playlistID) {
+    const n = Math.floor(Number(addedCount) || 0);
+    if (n <= 0) return;
+    const at = new Date().toISOString();
+    if (kind === 'playlist') {
+      if (!playlistID) return;
+      listSummary.playlists[playlistID] = { added: n, at };
+    } else {
+      listSummary.library = { added: n, at };
+    }
+    saveListSummary();
+  }
+
   function loadAllState() {
     return (async () => {
+      loadListSummary();
       // 플레이리스트
       const plRaw = lsGetJSON(KEYS.playlists, null);
       if (Array.isArray(plRaw)) {
@@ -1417,6 +1472,8 @@
   function deletePlaylist(id) {
     state.playlists = state.playlists.filter((p) => p.id !== id);
     if (state.selectedPlaylistID === id) state.selectedPlaylistID = null;
+    if (listSummary.playlists[id]) { delete listSummary.playlists[id]; saveListSummary(); }
+    if (state.reorder && state.reorder.key === `pl:${id}`) state.reorder = null;
     savePlaylists();
   }
   function attachToPlaylist(trackID, playlistID, skipSave) {
@@ -1438,6 +1495,48 @@
     else pl.trackIDs.push(trackID);
     pl.updatedAt = new Date().toISOString();
     savePlaylists();
+  }
+
+  /* ── 순번 이동(위/아래) ── */
+  function reorderKey(playlistID) { return playlistID ? `pl:${playlistID}` : 'library'; }
+
+  /* 곡을 한 칸 위(-1) 또는 아래(+1)로 옮기고 저장합니다. playlistID가 없으면 보관함 전체 순서를 바꿉니다. */
+  function moveTrackByStep(trackID, step, playlistID) {
+    if (step !== -1 && step !== 1) return false;
+    if (playlistID) {
+      const pl = playlistByID(playlistID);
+      if (!pl) return false;
+      const i = pl.trackIDs.indexOf(trackID);
+      const j = i + step;
+      if (i < 0 || j < 0 || j >= pl.trackIDs.length) return false;
+      const other = pl.trackIDs[j];
+      pl.trackIDs[j] = pl.trackIDs[i];
+      pl.trackIDs[i] = other;
+      pl.updatedAt = new Date().toISOString();
+      savePlaylists();
+      // 지금 재생 큐가 이 플레이리스트와 같은 곡들로 구성돼 있으면 큐 순서도 함께 맞춥니다.
+      if (state.activeQueueIDs.length === pl.trackIDs.length && pl.trackIDs.every((id) => state.activeQueueIDs.indexOf(id) >= 0)) {
+        state.activeQueueIDs = pl.trackIDs.slice();
+        saveSessionState();
+      }
+      return true;
+    }
+    // 보관함 전체 순서
+    const i = state.tracks.findIndex((t) => t.id === trackID);
+    const j = i + step;
+    if (i < 0 || j < 0 || j >= state.tracks.length) return false;
+    const other = state.tracks[j];
+    state.tracks[j] = state.tracks[i];
+    state.tracks[i] = other;
+    const qi = state.activeQueueIDs.indexOf(trackID);
+    const qj = state.activeQueueIDs.indexOf(other.id);
+    if (qi >= 0 && qj >= 0) {
+      state.activeQueueIDs[qi] = other.id;
+      state.activeQueueIDs[qj] = trackID;
+    }
+    saveTracks();
+    saveSessionState();
+    return true;
   }
 
   function stopEverything() {
@@ -1496,7 +1595,7 @@
     const files = Array.from(fileList || []).filter((f) => (f.type && f.type.indexOf('audio/') === 0) || AUDIO_EXT_RE.test(f.name));
     if (!files.length) { showToast('추가할 수 있는 오디오 파일이 없어요.'); return; }
 
-    let added = 0; let skipped = 0;
+    let added = 0; let skipped = 0; let addedToPlaylist = 0;
     const jobs = [];
     const existingKeys = new Set(
       state.tracks.filter((t) => t.kind === 'local').map((t) => `${t.fileName}|${t.size == null ? '' : t.size}`)
@@ -1507,7 +1606,7 @@
       const key = `${file.name}|${file.size}`;
       const dup = state.tracks.find((t) => t.kind === 'local' && t.fileName === file.name && (t.size == null || t.size === file.size));
       if (dup || existingKeys.has(key)) {
-        if (dup && targetPlaylistID) attachToPlaylist(dup.id, targetPlaylistID, true);
+        if (dup && targetPlaylistID && attachToPlaylist(dup.id, targetPlaylistID, true)) addedToPlaylist++;
         skipped++;
         continue;
       }
@@ -1528,12 +1627,14 @@
       };
       state.tracks.push(track);
       state.activeQueueIDs.push(id);
-      if (targetPlaylistID) attachToPlaylist(id, targetPlaylistID, true);
+      if (targetPlaylistID && attachToPlaylist(id, targetPlaylistID, true)) addedToPlaylist++;
       jobs.push({ file, track });
       added++;
     }
 
     if (added > 0) {
+      recordListAdd('library', added);
+      if (targetPlaylistID) recordListAdd('playlist', addedToPlaylist, targetPlaylistID);
       saveLastUpdated();
       saveTracks(); savePlaylists(); saveSessionState();
       requestPersistentStorage();
@@ -1589,6 +1690,7 @@
         renderAll();
       });
     } else if (skipped > 0) {
+      if (targetPlaylistID && addedToPlaylist > 0) recordListAdd('playlist', addedToPlaylist, targetPlaylistID);
       savePlaylists();
       renderAll();
       showToast(targetPlaylistID ? '이미 보관함에 있는 곡이라 플레이리스트에 담았어요.' : '이미 보관함에 있는 곡이에요.');
@@ -1616,7 +1718,11 @@
     }
     const existing = state.tracks.find((t) => t.kind === 'yt' && t.videoID === videoID);
     if (existing) {
-      if (targetPlaylistID) { attachToPlaylist(existing.id, targetPlaylistID); savePlaylists(); }
+      if (targetPlaylistID) {
+        const attached = attachToPlaylist(existing.id, targetPlaylistID);
+        if (attached) recordListAdd('playlist', 1, targetPlaylistID);
+        savePlaylists();
+      }
       playTrack(existing.id, state.activeQueueIDs.length ? state.activeQueueIDs : allQueueIDs(), true);
       showToast('이미 추가된 영상이라 바로 재생했어요.');
       return true;
@@ -1635,7 +1741,8 @@
     };
     state.tracks.push(track);
     state.activeQueueIDs.push(id);
-    if (targetPlaylistID) attachToPlaylist(id, targetPlaylistID);
+    recordListAdd('library', 1);
+    if (targetPlaylistID && attachToPlaylist(id, targetPlaylistID)) recordListAdd('playlist', 1, targetPlaylistID);
     saveLastUpdated();
     saveTracks(); savePlaylists(); saveSessionState();
     playTrack(id, state.activeQueueIDs, true);
@@ -1673,16 +1780,30 @@
     el.innerHTML = collageInner(list);
   }
 
-  function trackRowHTML(t, playlistID) {
+  function reorderBarHTML(t, playlistID, index, count) {
+    const pidAttr = playlistID ? ` data-playlist-id="${esc(playlistID)}"` : '';
+    const first = index <= 0;
+    const last = index >= count - 1;
+    return `<div class="track-reorder" role="group" aria-label="${esc(t.title)} 순번 이동">
+        <button class="reorder-btn" type="button" data-action="moveUp" data-id="${esc(t.id)}"${pidAttr}${first ? ' disabled' : ''} aria-label="${esc(t.title)} 위로 이동">▲ 위로</button>
+        <button class="reorder-btn" type="button" data-action="moveDown" data-id="${esc(t.id)}"${pidAttr}${last ? ' disabled' : ''} aria-label="${esc(t.title)} 아래로 이동">▼ 아래로</button>
+        <button class="reorder-close" type="button" data-action="closeReorder" aria-label="순번 이동 닫기">✕</button>
+      </div>`;
+  }
+
+  function trackRowHTML(t, playlistID, reorderOpts) {
     if (!t) return '';
     const isCurrent = state.currentTrackID === t.id;
     const total = Math.max(isCurrent && state.duration > 0 ? state.duration : (t.duration || 0), 1);
     const progress = isCurrent ? clamp(state.currentTime / total, 0, 1) : 0;
     const art = trackArtURL(t);
     const showWave = isCurrent && state.isPlaying;
+    const canReorder = !!(reorderOpts && reorderOpts.count > 0);
+    const reorderOpen = !!(canReorder && state.reorder && state.reorder.key === reorderKey(playlistID) && state.reorder.trackID === t.id);
+    const rowLabel = canReorder ? `${t.title} 재생 · 탭하면 위/아래로 옮기는 버튼이 열립니다` : `${t.title} 재생`;
     return `<div class="track-row-wrap" data-track-id="${esc(t.id)}" data-playlist-id="${playlistID ? esc(playlistID) : ''}">
       <button class="track-swipe-del" type="button" data-action="swipeDelete" data-id="${esc(t.id)}" data-playlist-id="${playlistID ? esc(playlistID) : ''}" aria-label="삭제">삭제</button>
-      <div class="track-row${isCurrent ? ' is-current' : ''}" data-track-id="${esc(t.id)}" role="button" tabindex="0" aria-label="${esc(t.title)} 재생">
+      <div class="track-row${isCurrent ? ' is-current' : ''}" data-track-id="${esc(t.id)}" role="button" tabindex="0" aria-label="${esc(rowLabel)}">
         <div class="track-main">
           <span class="track-drag-handle" aria-label="순서 이동">⋮⋮</span>
           ${showWave ? `<span class="track-wave">${icon('waveform')}</span>` : ''}
@@ -1695,17 +1816,35 @@
           <button class="icon-btn track-more" type="button" data-action="trackMenu" data-id="${esc(t.id)}" data-playlist-id="${playlistID ? esc(playlistID) : ''}" aria-label="곡 메뉴">${icon('more')}</button>
         </div>
         ${isCurrent ? `<div class="track-progress"><span style="width:${(progress * 100).toFixed(2)}%"></span></div>` : ''}
-      </div>
+      </div>${reorderOpen ? '\n      ' + reorderBarHTML(t, playlistID, reorderOpts.index, reorderOpts.count) : ''}
     </div>`;
   }
-  function rowsHTML(ids, playlistID) {
+  /* reorderScope가 truthy인 목록(보관함·플레이리스트 상세)은 곡을 탭하면 위/아래 이동 버튼이 열립니다. */
+  function rowsHTML(ids, playlistID, reorderScope) {
     if (!ids || !ids.length) return '';
     let out = '';
-    for (const id of ids) {
-      const t = trackByID(id);
-      if (t) out += trackRowHTML(t, playlistID);
+    const count = ids.length;
+    for (let i = 0; i < count; i++) {
+      const t = trackByID(ids[i]);
+      if (t) out += trackRowHTML(t, playlistID, reorderScope ? { index: i, count } : null);
     }
     return out;
+  }
+
+  /* 목록 맨 밑 요약 바: 직전 추가 건수 + 총 곡수 */
+  function listSummaryHTML(kind, total, playlistID) {
+    const count = Math.max(0, Math.floor(Number(total) || 0));
+    if (count <= 0) return '';
+    const entry = (kind === 'playlist') ? (playlistID ? listSummary.playlists[playlistID] : null) : listSummary.library;
+    const added = entry ? Math.max(0, Math.floor(Number(entry.added) || 0)) : 0;
+    const when = (added > 0 && entry && entry.at) ? relShortLabel(entry.at) : '';
+    const main = added > 0
+      ? `<span class="list-summary-added">+${added}곡 추가됨</span><span class="list-summary-sep" aria-hidden="true">·</span><span class="list-summary-total">총 ${count}곡</span>`
+      : `<span class="list-summary-total">총 ${count}곡</span>`;
+    const sub = added > 0 ? `<div class="list-summary-when">${esc(when ? `${when} 추가` : '방금 추가')}</div>` : '';
+    return `<div class="list-summary" data-summary="${esc(kind)}" role="status" aria-live="polite">
+      <div class="list-summary-main">${main}</div>${sub}
+    </div>`;
   }
 
   function emptyLibraryHTML() {
@@ -1838,7 +1977,7 @@
     } else if (list.length === 0) {
       trackEl.innerHTML = `<p class="empty-note" style="text-align:center;padding:28px 16px;">“${esc(state.searchText.trim())}”에 맞는 곡이 없어요.</p>`;
     } else {
-      trackEl.innerHTML = rowsHTML(queueIDs, null);
+      trackEl.innerHTML = rowsHTML(queueIDs, null, tab === 'library' ? 'library' : null) + listSummaryHTML('library', state.tracks.length);
     }
   }
 
@@ -1963,7 +2102,7 @@
         <p class="empty-desc">보관함에서 곡 오른쪽 ⋯ 메뉴의 “플레이리스트에 담기”로 곡을 넣어 보세요.</p>
       </div>`;
     } else {
-      trackEl.innerHTML = rowsHTML(pl.trackIDs, pl.id);
+      trackEl.innerHTML = rowsHTML(pl.trackIDs, pl.id, 'playlist') + listSummaryHTML('playlist', pl.trackIDs.length, pl.id);
     }
   }
 
@@ -2217,6 +2356,10 @@
     if (sel === '#nowPlaying') {
       state.dragging = false;
       if (state.ytVideoOn) setYtVideoOn(false);
+      // 스와이프로 내리던 도중 닫힘 등 → 시트 위치/투명도 원복
+      const npSheet = el.querySelector('.np-sheet');
+      if (npSheet) { npSheet.style.transform = ''; npSheet.style.transition = ''; npSheet.classList.remove('is-dragging'); }
+      el.style.opacity = '';
     }
     if (lastFocus && document.contains(lastFocus) && lastFocus.focus) {
       try { lastFocus.focus({ preventScroll: true }); } catch (e) { /* ignore */ }
@@ -2498,6 +2641,9 @@
     state.abLoopEnabled = false;
     state.searchText = '';
     state.selectedPlaylistID = null;
+    state.reorder = null;
+    listSummary.library = { added: 0, at: null };
+    listSummary.playlists = {};
     state.lastUpdated = new Date().toISOString();
     state.recentLimit = 30;
     state.ytActive = false;
@@ -2806,7 +2952,7 @@
 
   function bindEvents() {
     /* ── 상단 바 ── */
-    $('#backBtn').addEventListener('click', () => { state.selectedPlaylistID = null; renderAll(); const m = $('#main'); if (m) m.scrollTop = 0; });
+    $('#backBtn').addEventListener('click', () => { state.selectedPlaylistID = null; state.reorder = null; renderAll(); const m = $('#main'); if (m) m.scrollTop = 0; });
     $('#newPlaylistBtn').addEventListener('click', () => { promptNewPlaylist(); });
     $('#settingsBtn').addEventListener('click', () => { toggleAddMenu(false); openSettings(); });
     $('#addBtn').addEventListener('click', (e) => { e.stopPropagation(); toggleAddMenu(); });
@@ -2838,6 +2984,7 @@
         if (tab === 'playlists') state.selectedPlaylistID = null;
         else state.selectedPlaylistID = null;
         state.tab = tab;
+        state.reorder = null;
         renderAll();
         const m = $('#main'); if (m) m.scrollTop = 0;
       });
@@ -2876,11 +3023,36 @@
         if (action === 'resumeFolder') { resumeFolder(actionEl.dataset.folder); return; }
         if (action === 'pickFiles') { triggerFilePicker(null); return; }
         if (action === 'openYoutube') { openYouTubeSheet(); return; }
+        if (action === 'moveUp' || action === 'moveDown') {
+          e.stopPropagation();
+          const tid = actionEl.dataset.id;
+          const pid = actionEl.dataset.playlistId || null;
+          if (moveTrackByStep(tid, action === 'moveUp' ? -1 : 1, pid)) {
+            state.reorder = { key: reorderKey(pid), trackID: tid };
+            renderAll();
+          }
+          return;
+        }
+        if (action === 'closeReorder') {
+          e.stopPropagation();
+          state.reorder = null;
+          renderAll();
+          return;
+        }
       }
       const row = e.target.closest('.track-row');
       if (row) {
         const container = row.closest('[data-queue]');
         const queue = queueForContainer(container);
+        // 보관함·플레이리스트 상세에서 곡을 탭하면: 기존처럼 바로 재생 + 그 곡의 위/아래 이동 버튼이 펼쳐집니다.
+        const qkind = container && container.dataset ? container.dataset.queue : '';
+        let reorderPid = null; let canReorder = false;
+        if (qkind === 'pd' && state.selectedPlaylistID && playlistByID(state.selectedPlaylistID)) {
+          canReorder = true; reorderPid = state.selectedPlaylistID;
+        } else if (qkind === 'cv' && state.tab === 'library') {
+          canReorder = true; reorderPid = null;
+        }
+        state.reorder = canReorder ? { key: reorderKey(reorderPid), trackID: row.dataset.trackId } : null;
         playTrack(row.dataset.trackId, queue.length ? queue : visibleQueueIDs(), true);
         return;
       }
@@ -2888,6 +3060,7 @@
       if (prow) {
         state.selectedPlaylistID = prow.dataset.playlistId;
         state.tab = 'playlists';
+        state.reorder = null;
         renderAll();
         const m = $('#main'); if (m) m.scrollTop = 0;
       }
@@ -2929,39 +3102,160 @@
 
     /* ── 지금 재생 중 ── */
     $('#npClose').addEventListener('click', () => closeOverlay('#nowPlaying'));
-    /* ── 지금 재생 중 시트 아래로 스와이프 축소 ── */
+    /* ── 지금 재생 중 시트: 손가락으로 아래로 쓸어내려 줄이기(닫기) ──
+       · iOS Safari는 스크롤이 시작되면 pointer 이벤트를 pointercancel로 끊기 때문에
+         터치는 Touch Events(touchmove passive:false + preventDefault)로, 마우스/펜은 Pointer Events로 처리합니다.
+       · 그립/헤더 영역은 물론, 본문(np-body)이 스크롤 최상단(scrollTop <= 0)일 때도 아래로 당기면 시트가 따라 내려옵니다.
+       · 버튼·타임라인·레인지 등 조작 요소 위에서 시작한 터치는 절대 가로채지 않습니다. */
     (function bindNowPlayingSwipeDown() {
-      const sheet = $('#nowPlaying .np-sheet');
-      const header = $('#nowPlaying .np-header');
+      const backdrop = $('#nowPlaying');
+      const sheet = backdrop ? backdrop.querySelector('.np-sheet') : null;
       if (!sheet) return;
-      let startY = 0, dy = 0, startTime = 0, active = false;
-      sheet.addEventListener('pointerdown', (e) => {
-        if (e.target.closest('button, input, .timeline')) return;
-        const scroller = sheet.querySelector('.np-body');
-        if (header && !header.contains(e.target) && scroller && scroller.scrollTop > 0) return;
-        startY = e.clientY; dy = 0; startTime = performance.now(); active = true;
+      const header = sheet.querySelector('.np-header');
+      const grabber = sheet.querySelector('.sheet-grabber');
+      const body = sheet.querySelector('.np-body');
+      const CLOSE_DIST = 88;        // 이만큼(px) 내리면 닫기
+      const FLICK_VELOCITY = 0.45;  // px/ms 이상 빠르게 내리면 조금만 내려도 닫기
+      const FLICK_MIN_DIST = 22;    // 빠른 플릭으로 인정할 최소 이동 거리(px)
+      const MAX_FLICK_AGE = 120;    // 속도 계산에 쓰는 최근 이동 시간(ms)
+
+      let active = false;   // 제스처로 잡고 있는 중
+      let moved = false;    // 아래로 드래그 확정 여부
+      let fromBody = false;
+      let startX = 0, startY = 0, dy = 0;
+      let samples = [];
+      let pointerId = null;
+      let closeTimer = null, resetTimer = null;
+
+      function excluded(target) {
+        return !!(target && target.closest && target.closest(
+          'button, a, input, textarea, select, label, iframe, video, .timeline, .np-ab-row, .np-rates, .np-transport, .np-modes'
+        ));
+      }
+      function canStart(target) {
+        if (!target || !sheet.contains(target) || excluded(target)) return false;
+        if (header && header.contains(target)) return true;
+        if (grabber && (grabber === target || grabber.contains(target))) return true;
+        if (body && body.contains(target)) return body.scrollTop <= 0; // 스크롤 최상단일 때만
+        return false;
+      }
+
+      function begin(x, y, target) {
+        if (closeTimer) { clearTimeout(closeTimer); closeTimer = null; }
+        if (resetTimer) { clearTimeout(resetTimer); resetTimer = null; }
+        active = true; moved = false;
+        startX = x; startY = y; dy = 0;
+        fromBody = !!(body && body.contains(target));
+        samples = [{ t: performance.now(), y }];
         sheet.style.transition = 'none';
-      });
-      sheet.addEventListener('pointermove', (e) => {
+        sheet.classList.add('is-dragging');
+      }
+      function resetSheet() {
+        active = false; moved = false; dy = 0;
+        sheet.classList.remove('is-dragging');
+        sheet.style.transition = '';
+        sheet.style.transform = '';
+        if (backdrop) backdrop.style.opacity = '';
+      }
+      function cancelDrag() {
         if (!active) return;
-        dy = Math.max(0, e.clientY - startY);
-        if (dy > 0) sheet.style.transform = `translateY(${dy}px)`;
-      });
-      const finish = () => {
+        resetSheet();
+      }
+      /* true를 반환하면 브라우저 기본 스크롤/바운스를 막습니다. */
+      function moveTo(x, y) {
+        if (!active) return false;
+        const mx = x - startX;
+        const my = y - startY;
+        if (fromBody && body.scrollTop > 0) { cancelDrag(); return false; } // 본문 스크롤에 양보
+        if (!moved) {
+          if (Math.abs(my) < 8 && Math.abs(mx) < 8) return false; // 탭인지 드래그인지 아직 모름
+          if (my <= 0 || Math.abs(mx) > Math.abs(my)) {
+            // 위로 움직이거나 가로로 움직이면 시트 드래그가 아니라 일반 스크롤에 맡김
+            cancelDrag();
+            return false;
+          }
+          moved = true;
+        }
+        if (my <= 0) { dy = 0; sheet.style.transform = ''; }
+        else {
+          dy = my;
+          sheet.style.transform = `translateY(${dy}px)`;
+          if (backdrop) backdrop.style.opacity = String(Math.max(0.35, 1 - (dy / (window.innerHeight || 700)) * 0.65));
+        }
+        const now = performance.now();
+        samples.push({ t: now, y });
+        while (samples.length > 2 && now - samples[0].t > MAX_FLICK_AGE) samples.shift();
+        return true;
+      }
+      function finish() {
         if (!active) return;
         active = false;
-        const velocity = dy / Math.max(1, performance.now() - startTime);
-        sheet.style.transition = 'transform 0.22s ease';
-        if (dy > 110 || velocity > 0.65) {
+        sheet.classList.remove('is-dragging');
+        if (backdrop) backdrop.style.opacity = '';
+        let velocity = 0;
+        if (samples.length > 1) {
+          const first = samples[0];
+          const last = samples[samples.length - 1];
+          velocity = (last.y - first.y) / Math.max(1, last.t - first.t);
+        }
+        const shouldClose = moved && (dy > CLOSE_DIST || (dy > FLICK_MIN_DIST && velocity > FLICK_VELOCITY));
+        sheet.style.transition = 'transform 0.26s cubic-bezier(0.22, 0.9, 0.3, 1)';
+        if (shouldClose) {
           sheet.style.transform = 'translateY(100%)';
-          setTimeout(() => { sheet.style.transform = ''; sheet.style.transition = ''; closeOverlay('#nowPlaying'); }, 180);
+          closeTimer = setTimeout(() => {
+            closeTimer = null;
+            resetSheet();
+            closeOverlay('#nowPlaying');
+          }, 240);
         } else {
           sheet.style.transform = '';
-          setTimeout(() => { sheet.style.transition = ''; }, 220);
+          resetTimer = setTimeout(() => { resetTimer = null; if (!active) sheet.style.transition = ''; }, 280);
         }
+      }
+
+      /* 터치 (iOS Safari / Android Chrome) */
+      sheet.addEventListener('touchstart', (e) => {
+        if (e.touches.length !== 1) { if (active) cancelDrag(); return; }
+        const t = e.touches[0];
+        if (!canStart(e.target)) return;
+        begin(t.clientX, t.clientY, e.target);
+      }, { passive: true });
+
+      sheet.addEventListener('touchmove', (e) => {
+        if (!active) return;
+        if (e.touches.length !== 1) { cancelDrag(); return; }
+        const t = e.touches[0];
+        if (moveTo(t.clientX, t.clientY)) {
+          if (e.cancelable) e.preventDefault(); // 브라우저 스크롤/바운스 대신 시트가 손가락을 따라오게
+        }
+      }, { passive: false });
+
+      sheet.addEventListener('touchend', () => { finish(); }, { passive: true });
+      sheet.addEventListener('touchcancel', () => {
+        if (!active) return;
+        if (moved && dy > 0) finish(); else cancelDrag();
+      }, { passive: true });
+
+      /* 마우스·펜 (데스크톱) */
+      sheet.addEventListener('pointerdown', (e) => {
+        if (e.pointerType === 'touch') return; // 터치는 위 Touch Events에서 처리
+        if (typeof e.button === 'number' && e.button !== 0) return;
+        if (!canStart(e.target)) return;
+        pointerId = e.pointerId;
+        begin(e.clientX, e.clientY, e.target);
+        try { sheet.setPointerCapture(e.pointerId); } catch (err) { /* ignore */ }
+      });
+      sheet.addEventListener('pointermove', (e) => {
+        if (e.pointerType === 'touch' || !active || e.pointerId !== pointerId) return;
+        if (moveTo(e.clientX, e.clientY) && e.cancelable) e.preventDefault();
+      });
+      const endPointer = (e) => {
+        if (e.pointerType === 'touch' || !active || e.pointerId !== pointerId) return;
+        pointerId = null;
+        finish();
       };
-      sheet.addEventListener('pointerup', finish);
-      sheet.addEventListener('pointercancel', finish);
+      sheet.addEventListener('pointerup', endPointer);
+      sheet.addEventListener('pointercancel', endPointer);
     })();
 
     /* ── 플레이리스트 좌측 스와이프 삭제 + 위/아래 드래그 순서 이동 ── */
@@ -2987,7 +3281,9 @@
               const r = sib.getBoundingClientRect();
               if (ev.clientY < r.top + r.height / 2) { list.insertBefore(wrap, sib); return; }
             }
-            list.appendChild(wrap);
+            // 목록 맨 끝에는 하단 요약 바가 있을 수 있으므로 그 앞에 넣습니다.
+            const footer = Array.from(list.children).find((el) => el.classList && el.classList.contains('list-summary'));
+            if (footer) list.insertBefore(wrap, footer); else list.appendChild(wrap);
           };
           const onUp = () => {
             document.removeEventListener('pointermove', onMove);
