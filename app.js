@@ -11,7 +11,7 @@
   'use strict';
 
   /* ───────────────────────── 1. 상수 ───────────────────────── */
-  const APP_VERSION = '1.0.7';
+  const APP_VERSION = '1.0.13';
 
   const KEYS = {
     tracks: 'SavedTracks_v1',
@@ -2812,6 +2812,10 @@
     $('#miniTitle').textContent = t.title;
     $('#miniPlayIcon').setAttribute('href', state.isPlaying ? '#i-pause' : '#i-play');
     $('#miniPlay').setAttribute('aria-label', state.isPlaying ? '일시정지' : '재생');
+    [['#miniOne', state.repeatMode === 'one'], ['#miniAll', state.repeatMode === 'all'], ['#miniShuffle', !!state.isShuffle]].forEach(([sel, on]) => {
+      $(sel).classList.toggle('is-on', on);
+      $(sel).setAttribute('aria-pressed', String(on));
+    });
     updateMiniTime();
   }
   function updateMiniTime() {
@@ -3807,6 +3811,10 @@
       if ((e.key === 'Enter' || e.key === ' ') && e.target === $('#miniPlayer')) { e.preventDefault(); openNowPlaying(); }
     });
     $('#miniPlay').addEventListener('click', (e) => { e.stopPropagation(); togglePlay(); });
+    const setMode = (e, change, msg) => { e.stopPropagation(); change(); renderAll(); saveSessionState(); broadcastSyncState(true); showToast(msg(), { duration: 1300 }); };
+    $('#miniOne').addEventListener('click', (e) => setMode(e, () => { state.repeatMode = state.repeatMode === 'one' ? 'off' : 'one'; }, () => '반복: ' + REPEAT_LABEL[state.repeatMode]));
+    $('#miniAll').addEventListener('click', (e) => setMode(e, () => { state.repeatMode = state.repeatMode === 'all' ? 'off' : 'all'; }, () => '반복: ' + REPEAT_LABEL[state.repeatMode]));
+    $('#miniShuffle').addEventListener('click', (e) => setMode(e, () => { state.isShuffle = !state.isShuffle; }, () => state.isShuffle ? '셔플 켜짐' : '셔플 꺼짐'));
     $('#miniPrev').addEventListener('click', (e) => { e.stopPropagation(); prevTrack(); });
     $('#miniNext').addEventListener('click', (e) => { e.stopPropagation(); nextTrack(true); });
 
@@ -4224,6 +4232,7 @@
       updateMediaSession();
     });
     audioEl.addEventListener('playing', () => {
+      setupMediaSession(); // v1.0.13: iPadOS는 재생 중에 등록해야 이전/다음 버튼이 반영됨
       if (state.ytActive || sync.applyingRemote || isFollower()) return;
       state.isPlaying = true;
       state.audioReady = true;

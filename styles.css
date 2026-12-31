@@ -1485,3 +1485,8 @@ html[data-theme="light"] .collage-lg { box-shadow: 0 14px 34px rgba(24, 24, 27, 
 #saveBar[hidden] { display: none; }
 
 .track-row { user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+
+.mini-mode { flex: none; width: 34px; height: 40px; color: var(--text-2); }
+.mini-mode .icon { width: 19px; height: 19px; }
+.mini-mode.is-on { color: var(--accent); }
+@media (max-width: 420px) { .mini-main { gap: 4px; } .mini-mode { width: 28px; } #miniCover { display: none; } .mini-btn { width: 36px; } }
