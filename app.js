@@ -945,7 +945,48 @@
    * @param {string[]} queue
    * @param {boolean} autoPlay
    */
+  /* v1.0.8: 이전 창이 백그라운드에서 재생 중인데 응답이 없을 때, 마지막 기록 + 지난 시간으로 위치 계산 */
+  let orphan = null;
+  function orphanTime() {
+    const t = orphan.time + (Date.now() - orphan.at) / 1000 * orphan.rate;
+    if (t < orphan.duration) return t;
+    return orphan.repeatOne ? t % orphan.duration : null;
+  }
+  function stopOrphanEstimate() {
+    if (!orphan) return;
+    clearInterval(orphan.timer);
+    postSyncMessage({ id: uuid(), type: 'CMD', from: sync.ctxId, to: orphan.from, cmd: 'stop', at: Date.now() }, false);
+    orphan = null;
+  }
+  function startOrphanEstimate(m) {
+    if (!m || m.type !== 'STATE' || !m.isPlaying || m.ytActive || !(m.duration > 0) || !trackByID(m.trackID)) return;
+    orphan = { from: m.from, trackID: m.trackID, at: m.at, time: m.currentTime, duration: m.duration, rate: m.playbackRate || 1, repeatOne: m.repeatMode === 'one' };
+    if (orphanTime() === null) { orphan = null; return; }
+    state.currentTrackID = m.trackID;
+    state.duration = m.duration;
+    const step = () => {
+      if (!orphan) return;
+      // 이전 창이 응답했거나 그쪽에서 상태가 바뀌었으면 일반 동기화에 맡김
+      let now = null;
+      try { now = JSON.parse(lsGet(SYNC_LS_KEY)); } catch (e) { now = null; }
+      if (isFollower() || state.audioReady || state.currentTrackID !== orphan.trackID || (now && now.at !== orphan.at)) {
+        clearInterval(orphan.timer); orphan = null; return;
+      }
+      const t = orphanTime();
+      if (t === null) { clearInterval(orphan.timer); orphan = null; return; }
+      if (!state.dragging) { state.currentTime = t; updateTimeUI(); }
+    };
+    orphan.timer = setInterval(step, 500);
+    renderAll();
+    step();
+    showToast('백그라운드 재생 위치에 맞췄어요. ▶를 누르면 이어서 조작할 수 있어요.', { duration: 4000 });
+  }
+
   async function playTrack(trackID, queue, autoPlay) {
+    if (orphan) {
+      if (orphan.trackID === trackID && pendingLocalStart == null) pendingLocalStart = orphanTime();
+      stopOrphanEstimate();
+    }
     if (typeof autoPlay !== 'boolean') autoPlay = true;
     // v1.0.7: 다른 창/탭이 재생을 소유 중이면 그쪽을 멈추게 하고 이 창에서 직접 재생을 시작합니다.
     if (isFollower()) leaveFollowerForLocalPlayback();
@@ -2377,7 +2418,7 @@
     const art = trackArtURL(t);
     const showWave = isCurrent && state.isPlaying;
     const canReorder = !!(reorderOpts && reorderOpts.count > 0);
-    const reorderOpen = !!(canReorder && state.reorder && state.reorder.key === reorderKey(playlistID) && state.reorder.trackID === t.id);
+    const reorderOpen = false; // v1.0.8: 위로/아래로 버튼 제거
     const rowLabel = canReorder ? `${t.title} 재생 · 탭하면 위/아래로 옮기는 버튼이 열립니다` : `${t.title} 재생`;
     return `<div class="track-row-wrap" data-track-id="${esc(t.id)}" data-playlist-id="${playlistID ? esc(playlistID) : ''}">
       <button class="track-swipe-del" type="button" data-action="swipeDelete" data-id="${esc(t.id)}" data-playlist-id="${playlistID ? esc(playlistID) : ''}" aria-label="삭제">삭제</button>
@@ -4516,8 +4557,12 @@
     if (TAB_LABELS[h]) state.tab = h;
 
     applyTheme(state.themePref);
+    let last = null;
+    try { last = JSON.parse(lsGet(SYNC_LS_KEY)); } catch (e) { last = null; }
     initSync();
     renderAll();
+    // 살아 있는 이전 창이 응답할 시간을 준 뒤에만 추정
+    setTimeout(() => { if (!isFollower() && !state.audioReady && !state.isPlaying) startOrphanEstimate(last); }, 1500);
     if (currentTrack()) updateMediaSession();
     loadAllArtworkURLs().then(() => { if (artworkURLs.size) renderAll(); });
 
