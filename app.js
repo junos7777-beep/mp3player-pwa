@@ -11,7 +11,7 @@
   'use strict';
 
   /* ───────────────────────── 1. 상수 ───────────────────────── */
-  const APP_VERSION = '1.0.23';
+  const APP_VERSION = '1.0.24';
 
   const KEYS = {
     tracks: 'SavedTracks_v1',
@@ -1012,6 +1012,7 @@
   }
 
   async function playTrack(trackID, queue, autoPlay) {
+    interrupted = false;
     if (hidden().delete(trackID)) saveHidden();
     if (orphan) {
       const p = orphanPosition(orphan);
@@ -1141,7 +1142,44 @@
     updateMediaSession();
   }
 
+  /* v1.0.24: 다른 소리에 끊기면 즉시 정지하고 ▶ 아이콘으로 바꿈. 직접 누르기 전에는 다시 틀지 않음 */
+  let interrupted = false;
+  function showStopped() {
+    if (!state.isPlaying) return;
+    state.isPlaying = false;
+    if (!state.dragging) state.currentTime = Number(audioEl.currentTime) || state.currentTime;
+    stopTicker();
+    persistProgress(true);
+    renderAll();
+    updateMediaSession();
+    broadcastSyncState(true);
+  }
+  function interruptStop() {
+    interrupted = true;
+    if (!audioEl.paused) audioEl.pause();
+    showStopped();
+  }
+  function watchInterruption() {
+    let lastPos = -1; let movedAt = 0; let pausedCount = 0;
+    const check = () => {
+      if (state.ytActive || isFollower() || !state.isPlaying) { lastPos = -1; pausedCount = 0; return; }
+      if (audioEl.paused) {
+        // 소리는 멈췄는데 화면만 재생 중인 상태 (이벤트를 놓친 경우)
+        if (state.audioReady && ++pausedCount >= 4) { pausedCount = 0; showStopped(); }
+        return;
+      }
+      pausedCount = 0;
+      const pos = audioEl.currentTime;
+      if (pos !== lastPos || audioEl.seeking || audioEl.readyState < 3) { lastPos = pos; movedAt = Date.now(); return; }
+      // 재생 중이라는데 2초 넘게 위치가 그대로면 다른 소리에 끊긴 것
+      if (Date.now() - movedAt > 2000) { lastPos = -1; interruptStop(); }
+    };
+    setInterval(check, 500);
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) { lastPos = -1; setTimeout(check, 100); } });
+  }
+
   function togglePlay() {
+    interrupted = false;
     // v1.0.7: 다른 창/탭이 실제 재생을 소유하고 있으면 재생/일시정지를 그쪽에 원격 전달
     if (isFollower()) {
       if (sendSyncCommand(state.isPlaying ? 'pause' : 'play')) return;
@@ -4307,6 +4345,7 @@
     /* ── 오디오 엘리먼트 이벤트 (v1.0.7: 실제 오디오 상태와 UI를 항상 1:1로 유지) ── */
     audioEl.addEventListener('play', () => {
       if (state.ytActive || sync.applyingRemote || isFollower()) return;
+      if (interrupted) { audioEl.pause(); return; } // iPadOS의 자동 재개 차단
       state.isPlaying = true;
       state.audioReady = true;
       startTicker();
@@ -4326,8 +4365,8 @@
     // v1.0.23: 다른 소리에 끼어들기를 당하면 완전히 정지 (자동 재개 안 함)
     if (navigator.audioSession && navigator.audioSession.addEventListener) {
       navigator.audioSession.addEventListener('statechange', () => {
-        if (navigator.audioSession.state !== 'interrupted' || state.ytActive || audioEl.paused) return;
-        audioEl.pause();
+        if (navigator.audioSession.state !== 'interrupted' || state.ytActive || (audioEl.paused && !state.isPlaying)) return;
+        interruptStop();
       });
     }
     audioEl.addEventListener('pause', () => {
@@ -4747,6 +4786,7 @@
 
     applyTheme(state.themePref);
     initClaim();
+    watchInterruption();
     initSync();
     renderAll();
     setTimeout(syncFromMirror, 1500); // 살아 있는 이전 창이 먼저 응답할 시간을 줌
