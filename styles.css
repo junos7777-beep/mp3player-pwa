@@ -1505,3 +1505,8 @@ html[data-theme="light"] .collage-lg { box-shadow: 0 14px 34px rgba(24, 24, 27, 
     radial-gradient(circle closest-side, #111 0 4%, var(--accent) 5% 32%, transparent 33%),
     conic-gradient(transparent 0 40deg, rgba(255,255,255,.14) 60deg, transparent 80deg 220deg, rgba(255,255,255,.14) 240deg, transparent 260deg),
     repeating-radial-gradient(circle closest-side, #0d0d0f 0 3%, #2a2a2e 4% 5%); }
+
+/* v1.0.18: 자켓 아래 조작 바 */
+.mini-player.is-inline { position: relative; inset: auto; transform: none; width: 100%; max-width: 420px; margin: 12px auto; flex: none; }
+.mini-player.is-inline #miniCover, .mini-player.is-inline .mini-info { display: none; }
+.mini-player.is-inline .mini-main { justify-content: space-evenly; }

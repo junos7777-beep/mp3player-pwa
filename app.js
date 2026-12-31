@@ -11,7 +11,7 @@
   'use strict';
 
   /* ───────────────────────── 1. 상수 ───────────────────────── */
-  const APP_VERSION = '1.0.17';
+  const APP_VERSION = '1.0.18';
 
   const KEYS = {
     tracks: 'SavedTracks_v1',
@@ -2515,6 +2515,31 @@
     </div>`;
   }
   /* reorderScope가 truthy인 목록(보관함·플레이리스트 상세)은 곡을 탭하면 위/아래 이동 버튼이 열립니다. */
+  /* v1.0.18: 목록은 재생 중인 곡의 다음 곡부터 (마지막 뒤에는 처음 곡으로 이어짐) */
+  function upNext(ids) {
+    const k = ids.indexOf(state.currentTrackID);
+    return k < 0 ? ids : ids.slice(k + 1).concat(ids.slice(0, k));
+  }
+  /* 끌어서 바꾼 화면 순서를 원래 목록 순서로 되돌림 */
+  function fromUpNext(shown, full) {
+    const k = full.indexOf(state.currentTrackID);
+    if (k < 0 || shown.includes(full[k])) return shown;
+    const tail = full.length - 1 - k;
+    return shown.slice(tail).concat(full[k], shown.slice(0, tail));
+  }
+  /* 재생 중이면 조작 버튼을 큰 자켓 아래로 옮김 (검색·플레이리스트 목록에서는 하단 유지) */
+  let miniHome = null;
+  function placeMiniPlayer() {
+    const mini = $('#miniPlayer');
+    if (!miniHome) miniHome = { parent: mini.parentNode, next: mini.nextSibling };
+    const inPl = state.tab === 'playlists';
+    const play = inPl ? (state.selectedPlaylistID ? $('#pdPlay') : null) : (state.tab === 'search' ? null : $('#cvPlay'));
+    const row = play && currentTrack() ? play.parentElement : null;
+    ['#cvPlay', '#pdPlay'].forEach((sel) => { const r = $(sel).parentElement; r.style.display = r === row ? 'none' : ''; });
+    mini.classList.toggle('is-inline', !!row);
+    if (row) { if (mini.nextSibling !== row) row.before(mini); }
+    else if (mini.parentNode !== miniHome.parent) miniHome.parent.insertBefore(mini, miniHome.next);
+  }
   function rowsHTML(ids, playlistID, reorderScope) {
     if (!ids || !ids.length) return '';
     let out = '';
@@ -2672,7 +2697,7 @@
     } else if (list.length === 0) {
       trackEl.innerHTML = `<p class="empty-note" style="text-align:center;padding:28px 16px;">“${esc(state.searchText.trim())}”에 맞는 곡이 없어요.</p>`;
     } else {
-      trackEl.innerHTML = rowsHTML(queueIDs, null, isSearch ? null : 'library') + listSummaryHTML('library', state.tracks.length);
+      trackEl.innerHTML = rowsHTML(isSearch ? queueIDs : upNext(queueIDs), null, isSearch ? null : 'library') + listSummaryHTML('library', state.tracks.length);
     }
   }
 
@@ -2797,7 +2822,7 @@
         <p class="empty-desc">보관함에서 곡 오른쪽 ⋯ 메뉴의 “플레이리스트에 담기”로 곡을 넣어 보세요.</p>
       </div>`;
     } else {
-      trackEl.innerHTML = rowsHTML(pl.trackIDs, pl.id, 'playlist') + listSummaryHTML('playlist', pl.trackIDs.length, pl.id);
+      trackEl.innerHTML = rowsHTML(upNext(pl.trackIDs), pl.id, 'playlist') + listSummaryHTML('playlist', pl.trackIDs.length, pl.id);
     }
   }
 
@@ -3000,6 +3025,7 @@
     renderTopbar();
     renderMain();
     renderMiniPlayer();
+    placeMiniPlayer();
     renderNowPlaying();
     updateTimeUI();
     // v1.0.7: 상태가 바뀔 때마다 다른 창/탭/백그라운드 컨텍스트와 재생 상태를 공유
@@ -3820,6 +3846,7 @@
     const setMode = (e, change, msg) => { e.stopPropagation(); change(); renderAll(); saveSessionState(); broadcastSyncState(true); showToast(msg(), { duration: 1300 }); };
     $('#miniRepeat').addEventListener('click', (e) => setMode(e, () => { state.repeatMode = nextRepeat(state.repeatMode); }, () => '반복: ' + REPEAT_LABEL[state.repeatMode]));
     $('#miniShuffle').addEventListener('click', (e) => setMode(e, () => { state.isShuffle = !state.isShuffle; }, () => state.isShuffle ? '셔플 켜짐' : '셔플 꺼짐'));
+    ['#cvCollage', '#pdCollage'].forEach((sel) => $(sel).addEventListener('click', () => { if (currentTrack()) openNowPlaying(); }));
     $('#miniPrev').addEventListener('click', (e) => { e.stopPropagation(); prevTrack(); });
     $('#miniNext').addEventListener('click', (e) => { e.stopPropagation(); nextTrack(true); });
 
@@ -4024,8 +4051,10 @@
             document.removeEventListener('pointercancel', onUp);
             wrap.classList.remove('is-reordering');
             wrap.style.transform = '';
-            const ids = Array.from(list.querySelectorAll('.track-row-wrap')).map((el) => el.dataset.trackId);
+            let ids = Array.from(list.querySelectorAll('.track-row-wrap')).map((el) => el.dataset.trackId);
             const plId = wrap.dataset.playlistId;
+            const full = plId ? ((playlistByID(plId) || {}).trackIDs || []) : allQueueIDs();
+            ids = fromUpNext(ids, full);
             if (plId) {
               const pl = playlistByID(plId);
               if (pl) {
