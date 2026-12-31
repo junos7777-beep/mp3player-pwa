@@ -3,7 +3,7 @@
  * - YouTube(iframe_api, googlevideo, ytimg 등)와 모든 외부 도메인 요청은
  *   가로채지 않고 네트워크로 그대로 통과시킵니다.
  */
-const CACHE_NAME = 'mp3player-shell-v1.0.9';
+const CACHE_NAME = 'mp3player-shell-v1.0.7';
 const PRECACHE_URLS = [
   './',
   './index.html',
@@ -57,16 +57,6 @@ self.addEventListener('activate', (event) => {
 self.addEventListener('message', (event) => {
   if (event.data && event.data.type === 'SKIP_WAITING') {
     self.skipWaiting();
-    return;
-  }
-  if (event.data && event.data.type === 'CLIENT_COUNT') {
-    const port = event.ports && event.ports[0];
-    event.waitUntil((async () => {
-      const clients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
-      const sourceId = event.source && event.source.id;
-      const otherClients = clients.filter((client) => client.id !== sourceId).length;
-      if (port) port.postMessage({ otherClients, total: clients.length });
-    })());
   }
 });
 
@@ -112,26 +102,8 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // 앱 코드는 네트워크를 먼저 보고, 오프라인일 때만 캐시를 씁니다. 이전 코드가 남아 수정이 안 먹는 일을 막습니다.
-  const isAppCode = req.destination === 'script' || req.destination === 'style' || req.destination === 'document' || /\.(?:js|css|html|webmanifest)$/i.test(url.pathname) || /\/manifest\.json$/i.test(url.pathname);
-  if (isAppCode) {
-    event.respondWith(
-      (async () => {
-        const cache = await caches.open(CACHE_NAME);
-        try {
-          const fresh = await fetch(req);
-          if (fresh && fresh.ok) cache.put(req, fresh.clone()).catch(() => {});
-          return fresh;
-        } catch (err) {
-          return (await cache.match(req, { ignoreSearch: true })) || new Response('', { status: 504, statusText: 'Offline' });
-        }
-      })()
-    );
-    return;
-  }
-
-  // 아이콘 등 나머지 같은 출처 자산: 캐시 우선 + 백그라운드 갱신
-  if (req.destination === 'image' || req.destination === 'font' || req.destination === 'manifest' || /\.(png|jpe?g|svg|webp|ico|json)$/i.test(url.pathname)) {
+  // 같은 출처의 정적 자산: 캐시 우선 + 백그라운드 갱신(stale-while-revalidate)
+  if (req.destination === 'image' || ['style', 'script', 'manifest', 'font', 'document'].includes(req.destination) || /\.(png|jpe?g|svg|webp|ico|css|js|json|webmanifest)$/i.test(url.pathname)) {
     event.respondWith(
       (async () => {
         const cache = await caches.open(CACHE_NAME);
