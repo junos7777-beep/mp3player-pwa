@@ -11,7 +11,7 @@
   'use strict';
 
   /* ───────────────────────── 1. 상수 ───────────────────────── */
-  const APP_VERSION = '1.0.13';
+  const APP_VERSION = '1.0.14';
 
   const KEYS = {
     tracks: 'SavedTracks_v1',
@@ -2812,10 +2812,16 @@
     $('#miniTitle').textContent = t.title;
     $('#miniPlayIcon').setAttribute('href', state.isPlaying ? '#i-pause' : '#i-play');
     $('#miniPlay').setAttribute('aria-label', state.isPlaying ? '일시정지' : '재생');
-    [['#miniOne', state.repeatMode === 'one'], ['#miniAll', state.repeatMode === 'all'], ['#miniShuffle', !!state.isShuffle]].forEach(([sel, on]) => {
-      $(sel).classList.toggle('is-on', on);
-      $(sel).setAttribute('aria-pressed', String(on));
-    });
+    const mark = (sel, on, text) => {
+      const el = $(sel);
+      el.classList.toggle('is-on', on);
+      el.setAttribute('aria-pressed', String(on));
+      el.querySelector('span').textContent = text;
+    };
+    mark('#miniShuffle', !!state.isShuffle, state.isShuffle ? '셔플 켬' : '셔플 끔');
+    mark('#miniRepeat', state.repeatMode !== 'off', { off: '반복 끔', all: '전곡', one: '한 곡' }[state.repeatMode]);
+    $('#miniRepeat use').setAttribute('href', state.repeatMode === 'one' ? '#i-repeat-one' : '#i-repeat');
+    $('#miniRepeat').setAttribute('aria-label', REPEAT_LABEL[state.repeatMode]);
     updateMiniTime();
   }
   function updateMiniTime() {
@@ -3812,8 +3818,7 @@
     });
     $('#miniPlay').addEventListener('click', (e) => { e.stopPropagation(); togglePlay(); });
     const setMode = (e, change, msg) => { e.stopPropagation(); change(); renderAll(); saveSessionState(); broadcastSyncState(true); showToast(msg(), { duration: 1300 }); };
-    $('#miniOne').addEventListener('click', (e) => setMode(e, () => { state.repeatMode = state.repeatMode === 'one' ? 'off' : 'one'; }, () => '반복: ' + REPEAT_LABEL[state.repeatMode]));
-    $('#miniAll').addEventListener('click', (e) => setMode(e, () => { state.repeatMode = state.repeatMode === 'all' ? 'off' : 'all'; }, () => '반복: ' + REPEAT_LABEL[state.repeatMode]));
+    $('#miniRepeat').addEventListener('click', (e) => setMode(e, () => { state.repeatMode = nextRepeat(state.repeatMode); }, () => '반복: ' + REPEAT_LABEL[state.repeatMode]));
     $('#miniShuffle').addEventListener('click', (e) => setMode(e, () => { state.isShuffle = !state.isShuffle; }, () => state.isShuffle ? '셔플 켜짐' : '셔플 꺼짐'));
     $('#miniPrev').addEventListener('click', (e) => { e.stopPropagation(); prevTrack(); });
     $('#miniNext').addEventListener('click', (e) => { e.stopPropagation(); nextTrack(true); });
