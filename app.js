@@ -11,7 +11,7 @@
   'use strict';
 
   /* ───────────────────────── 1. 상수 ───────────────────────── */
-  const APP_VERSION = '1.0.24';
+  const APP_VERSION = '1.0.25';
 
   const KEYS = {
     tracks: 'SavedTracks_v1',
@@ -2670,9 +2670,9 @@
       newBtn.hidden = tab !== 'playlists';
     }
     // v1.0.22: 보관함·플레이리스트 안에서는 제목 대신 정렬·선택 버튼
-    const tools = tab === 'library' || !!pl;
+    const tools = tab === 'library' || tab === 'home' || !!pl;
     $('#listTools').hidden = !tools;
-    title.hidden = tab === 'library' && !pl;
+    title.hidden = (tab === 'library' || tab === 'home') && !pl;
     $$('.tab-btn').forEach((b) => b.setAttribute('aria-current', String(b.dataset.tab === tab)));
   }
 
@@ -3813,17 +3813,9 @@
           e.stopPropagation();
           const tid = actionEl.dataset.id;
           const pid = actionEl.dataset.playlistId || '';
-          const t = trackByID(tid);
-          confirmModal({
-            title: pid ? '플레이리스트에서 뺄까요?' : '보관함에서 삭제',
-            message: t ? `“${t.title}”을(를) ${pid ? '이 목록에서 뺄까요?' : '보관함에서 삭제할까요?'}` : '선택한 곡을 삭제할까요?',
-            confirmLabel: '삭제',
-            danger: true
-          }).then((ok) => {
-            if (!ok) return;
-            if (pid) { toggleTrackInPlaylist(tid, pid); renderAll(); showToast('목록에서 뺐어요.'); }
-            else { removeTrack(tid); }
-          });
+          // v1.0.25: 확인 팝업 없이 바로 삭제
+          if (pid) { toggleTrackInPlaylist(tid, pid); renderAll(); showToast('목록에서 뺐어요.'); }
+          else { removeTrack(tid); }
           return;
         }
         if (action === 'trackMenu') {
