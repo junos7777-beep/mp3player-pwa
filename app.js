@@ -11,7 +11,7 @@
   'use strict';
 
   /* ───────────────────────── 1. 상수 ───────────────────────── */
-  const APP_VERSION = '1.0.19';
+  const APP_VERSION = '1.0.20';
 
   const KEYS = {
     tracks: 'SavedTracks_v1',
@@ -959,11 +959,11 @@
       if (t < dur) return { id, time: t, duration: dur };
       t -= dur;
       if (m.repeatMode === 'one') continue;
-      if (m.shuffle) return null;
-      let i = q.indexOf(id) + 1;
+      const order = playOrder(q);
+      let i = order.indexOf(id) + 1;
       if (i === 0) return null;
-      if (i >= q.length) { if (m.repeatMode !== 'all') return null; i = 0; }
-      id = q[i];
+      if (i >= order.length) { if (m.repeatMode !== 'all') return null; i = 0; }
+      id = order[i];
       const next = trackByID(id);
       if (!next || next.kind === 'yt') return null;
       dur = next.duration || 0;
@@ -1228,15 +1228,12 @@
     const i = queue.indexOf(cur);
     if (i < 0) { playTrack(queue[0], queue, true); return; }
     if (!manual && state.repeatMode === 'one') { playTrack(cur, queue, true); return; }
-    if (state.isShuffle && queue.length > 1) {
-      const pool = queue.filter((id) => id !== cur);
-      const pick = pool[Math.floor(Math.random() * pool.length)];
-      if (pick) { playTrack(pick, queue, true); return; }
-    }
-    if (i + 1 < queue.length) {
-      playTrack(queue[i + 1], queue, true);
+    const order = playOrder(queue);
+    const j = order.indexOf(cur);
+    if (j + 1 < order.length) {
+      playTrack(order[j + 1], queue, true);
     } else if (state.repeatMode === 'all' || manual) {
-      playTrack(queue[0], queue, true);
+      playTrack(order[0], queue, true);
     } else {
       // 반복 끔 + 목록 끝
       state.isPlaying = false;
@@ -1254,8 +1251,9 @@
     if (!queue.length) return;
     const i = queue.indexOf(state.currentTrackID);
     if (i < 0) { playTrack(queue[0], queue, true); return; }
-    const prevIdx = (i - 1 + queue.length) % queue.length;
-    playTrack(queue[prevIdx], queue, true);
+    const order = playOrder(queue);
+    const prevIdx = (order.indexOf(state.currentTrackID) - 1 + order.length) % order.length;
+    playTrack(order[prevIdx], queue, true);
   }
 
   function seekTo(t) {
@@ -2516,14 +2514,32 @@
   }
   /* reorderScope가 truthy인 목록(보관함·플레이리스트 상세)은 곡을 탭하면 위/아래 이동 버튼이 열립니다. */
   /* v1.0.18: 목록은 재생 중인 곡의 다음 곡부터 (마지막 뒤에는 처음 곡으로 이어짐) */
-  function upNext(ids) {
+  /* v1.0.20: 셔플은 미리 정한 순서대로 재생 → 목록이 실제 다음 곡을 보여줌 */
+  const SHUFFLE_KEY = 'MP3PlayerShuffle_v1';
+  let shuffleKeys = null;
+  const saveShuffle = () => lsSet(SHUFFLE_KEY, JSON.stringify(shuffleKeys));
+  function playOrder(ids) {
+    if (!state.isShuffle) {
+      if (shuffleKeys || lsGet(SHUFFLE_KEY)) { shuffleKeys = null; lsRemove(SHUFFLE_KEY); }
+      return ids;
+    }
+    if (!shuffleKeys) shuffleKeys = lsGetJSON(SHUFFLE_KEY, null) || {};
+    let added = false;
+    ids.forEach((id) => { if (!(id in shuffleKeys)) { shuffleKeys[id] = Math.random(); added = true; } });
+    if (added) saveShuffle();
+    return ids.slice().sort((a, b) => shuffleKeys[a] - shuffleKeys[b]);
+  }
+  function upNext(list) {
+    const ids = playOrder(list);
     const k = ids.indexOf(state.currentTrackID);
-    return k < 0 ? ids : ids.slice(k + 1).concat(ids.slice(0, k));
+    if (k < 0) return ids;
+    return state.repeatMode === 'off' ? ids.slice(k + 1) : ids.slice(k + 1).concat(ids.slice(0, k));
   }
   /* 끌어서 바꾼 화면 순서를 원래 목록 순서로 되돌림 */
   function fromUpNext(shown, full) {
     const k = full.indexOf(state.currentTrackID);
     if (k < 0 || shown.includes(full[k])) return shown;
+    if (state.repeatMode === 'off') return full.slice(0, k + 1).concat(shown);
     const tail = full.length - 1 - k;
     return shown.slice(tail).concat(full[k], shown.slice(0, tail));
   }
@@ -2854,6 +2870,8 @@
     if (!t) return;
     const sub = $('#miniSub');
     if (sub) sub.textContent = `${t.artist} · ${fmt(state.currentTime)} / ${fmt(state.duration)} · ${fmtRate(state.playbackRate)}`;
+    $('#miniElapsed').textContent = fmt(state.currentTime);
+    $('#miniRemain').textContent = '-' + fmt(Math.max(0, state.duration - state.currentTime));
     const total = Math.max(state.duration, 1);
     const bar = $('#miniProgress');
     if (bar) bar.style.width = `${(clamp(state.currentTime / total, 0, 1) * 100).toFixed(2)}%`;
@@ -4054,7 +4072,14 @@
             let ids = Array.from(list.querySelectorAll('.track-row-wrap')).map((el) => el.dataset.trackId);
             const plId = wrap.dataset.playlistId;
             const full = plId ? ((playlistByID(plId) || {}).trackIDs || []) : allQueueIDs();
-            ids = fromUpNext(ids, full);
+            ids = fromUpNext(ids, playOrder(full));
+            if (state.isShuffle) {
+              // 셔플 중 끌어서 바꾸면 재생 순서만 변경
+              ids.forEach((id, i) => { shuffleKeys[id] = i / ids.length; });
+              saveShuffle();
+              renderAll();
+              return;
+            }
             if (plId) {
               const pl = playlistByID(plId);
               if (pl) {
