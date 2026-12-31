@@ -3,7 +3,7 @@
  * - YouTube(iframe_api, googlevideo, ytimg 등)와 모든 외부 도메인 요청은
  *   가로채지 않고 네트워크로 그대로 통과시킵니다.
  */
-const CACHE_NAME = 'mp3player-shell-v1.0.8';
+const CACHE_NAME = 'mp3player-shell-v1.0.9';
 const PRECACHE_URLS = [
   './',
   './index.html',

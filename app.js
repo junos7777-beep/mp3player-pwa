@@ -947,10 +947,36 @@
    */
   /* v1.0.8: 이전 창이 백그라운드에서 재생 중인데 응답이 없을 때, 마지막 기록 + 지난 시간으로 위치 계산 */
   let orphan = null;
-  function orphanTime() {
-    const t = orphan.time + (Date.now() - orphan.at) / 1000 * orphan.rate;
-    if (t < orphan.duration) return t;
-    return orphan.repeatOne ? t % orphan.duration : null;
+  /* v1.0.9: 곡이 끝났으면 재생 목록을 따라 다음 곡까지 계산 (셔플은 예측 불가) */
+  function orphanPosition(m) {
+    let id = m.trackID;
+    let dur = m.duration;
+    let t = m.time + (Date.now() - m.at) / 1000 * m.rate;
+    const q = state.activeQueueIDs.length ? state.activeQueueIDs : allQueueIDs();
+    for (let n = 0; n < 2000; n++) {
+      if (!(dur > 0)) return { id, time: 0, duration: 0 };
+      if (t < dur) return { id, time: t, duration: dur };
+      t -= dur;
+      if (m.repeatMode === 'one') continue;
+      if (m.shuffle) return null;
+      let i = q.indexOf(id) + 1;
+      if (i === 0) return null;
+      if (i >= q.length) { if (m.repeatMode !== 'all') return null; i = 0; }
+      id = q[i];
+      const next = trackByID(id);
+      if (!next || next.kind === 'yt') return null;
+      dur = next.duration || 0;
+    }
+    return null;
+  }
+  function endOrphanEstimate() { if (orphan) { clearInterval(orphan.timer); orphan = null; } }
+  function syncFromMirror() {
+    if (isFollower() || state.ytActive || (audioEl.src && !audioEl.paused)) return;
+    let m = null;
+    try { m = JSON.parse(lsGet(SYNC_LS_KEY)); } catch (e) { m = null; }
+    if (!m || m.type !== 'STATE' || m.from === sync.ctxId || !m.isPlaying || m.ytActive) { endOrphanEstimate(); return; }
+    if (m.at <= sync.lastLocalActionAt || Date.now() - m.at > 6 * 3600 * 1000) return;
+    startOrphanEstimate(m);
   }
   function stopOrphanEstimate() {
     if (!orphan) return;
@@ -959,32 +985,36 @@
     orphan = null;
   }
   function startOrphanEstimate(m) {
-    if (!m || m.type !== 'STATE' || !m.isPlaying || m.ytActive || !(m.duration > 0) || !trackByID(m.trackID)) return;
-    orphan = { from: m.from, trackID: m.trackID, at: m.at, time: m.currentTime, duration: m.duration, rate: m.playbackRate || 1, repeatOne: m.repeatMode === 'one' };
-    if (orphanTime() === null) { orphan = null; return; }
-    state.currentTrackID = m.trackID;
-    state.duration = m.duration;
+    if (!trackByID(m.trackID)) return;
+    const base = { from: m.from, trackID: m.trackID, at: m.at, time: m.currentTime || 0, duration: m.duration || 0, rate: m.playbackRate || 1, repeatMode: m.repeatMode, shuffle: !!m.isShuffle };
+    if (!orphanPosition(base)) return;
+    endOrphanEstimate();
+    orphan = base;
+    state.audioReady = false; // ▶를 누르면 계산한 곡·위치를 새로 불러옴
     const step = () => {
       if (!orphan) return;
-      // 이전 창이 응답했거나 그쪽에서 상태가 바뀌었으면 일반 동기화에 맡김
       let now = null;
       try { now = JSON.parse(lsGet(SYNC_LS_KEY)); } catch (e) { now = null; }
-      if (isFollower() || state.audioReady || state.currentTrackID !== orphan.trackID || (now && now.at !== orphan.at)) {
-        clearInterval(orphan.timer); orphan = null; return;
-      }
-      const t = orphanTime();
-      if (t === null) { clearInterval(orphan.timer); orphan = null; return; }
-      if (!state.dragging) { state.currentTime = t; updateTimeUI(); }
+      if (now && now.at !== orphan.at) { endOrphanEstimate(); syncFromMirror(); return; }
+      if (isFollower() || (audioEl.src && !audioEl.paused)) { endOrphanEstimate(); return; }
+      const p = orphanPosition(orphan);
+      if (!p) { endOrphanEstimate(); return; }
+      const changed = state.currentTrackID !== p.id;
+      state.currentTrackID = p.id;
+      state.duration = p.duration;
+      if (!state.dragging) state.currentTime = p.time;
+      if (changed) renderAll(); else updateTimeUI();
     };
     orphan.timer = setInterval(step, 500);
-    renderAll();
     step();
-    showToast('백그라운드 재생 위치에 맞췄어요. ▶를 누르면 이어서 조작할 수 있어요.', { duration: 4000 });
+    renderAll();
   }
 
   async function playTrack(trackID, queue, autoPlay) {
     if (orphan) {
-      if (orphan.trackID === trackID && pendingLocalStart == null) pendingLocalStart = orphanTime();
+      const p = orphanPosition(orphan);
+      // ▶(현재 곡)를 누른 경우에만 계산한 위치에서 이어 재생
+      if (p && p.id === trackID && pendingLocalStart == null) pendingLocalStart = p.time;
       stopOrphanEstimate();
     }
     if (typeof autoPlay !== 'boolean') autoPlay = true;
@@ -4248,6 +4278,13 @@
     document.addEventListener('resume', () => { handleForegroundReturn(); });
     window.addEventListener('beforeunload', () => { persistProgress(true); saveSessionState(); });
 
+    let mirrorTimer = null;
+    const resync = () => { clearTimeout(mirrorTimer); mirrorTimer = setTimeout(syncFromMirror, 1200); };
+    window.addEventListener('focus', resync);
+    window.addEventListener('pageshow', resync);
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) resync(); });
+    window.addEventListener('storage', (e) => { if (e.key === SYNC_LS_KEY && !orphan) resync(); });
+
     /* ── 해시 딥링크 (manifest shortcuts) ── */
     window.addEventListener('hashchange', () => {
       const h = (location.hash || '').replace('#', '');
@@ -4557,12 +4594,9 @@
     if (TAB_LABELS[h]) state.tab = h;
 
     applyTheme(state.themePref);
-    let last = null;
-    try { last = JSON.parse(lsGet(SYNC_LS_KEY)); } catch (e) { last = null; }
     initSync();
     renderAll();
-    // 살아 있는 이전 창이 응답할 시간을 준 뒤에만 추정
-    setTimeout(() => { if (!isFollower() && !state.audioReady && !state.isPlaying) startOrphanEstimate(last); }, 1500);
+    setTimeout(syncFromMirror, 1500); // 살아 있는 이전 창이 먼저 응답할 시간을 줌
     if (currentTrack()) updateMediaSession();
     loadAllArtworkURLs().then(() => { if (artworkURLs.size) renderAll(); });
 
