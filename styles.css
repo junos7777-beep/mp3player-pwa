@@ -1498,15 +1498,21 @@ html[data-theme="light"] .collage-lg { box-shadow: 0 14px 34px rgba(24, 24, 27, 
 .mini-mode, .mini-mode.is-on { background: transparent; border: 0; color: var(--text-2); }
 .mini-mode .icon { width: 23px; height: 23px; stroke-width: 3.2; }
 .mini-mode.is-on { color: var(--accent); }
-/* 자켓이 없는 곡: 멈춰 있는 레코드판 */
-#npCover:not(:has(img)), #cvCollage:not(:has(img)), #pdCollage:not(:has(img)) { position: relative; border-radius: 50%; overflow: hidden; }
-#npCover:not(:has(img))::after, #cvCollage:not(:has(img))::after, #pdCollage:not(:has(img))::after { content: ''; position: absolute; inset: 0; border-radius: 50%; pointer-events: none;
-  background:
-    radial-gradient(circle closest-side, #111 0 4%, var(--accent) 5% 32%, transparent 33%),
-    conic-gradient(transparent 0 40deg, rgba(255,255,255,.14) 60deg, transparent 80deg 220deg, rgba(255,255,255,.14) 240deg, transparent 260deg),
-    repeating-radial-gradient(circle closest-side, #0d0d0f 0 3%, #2a2a2e 4% 5%); }
-
+/* 자켓이 없는 곡: 기본 그림 */
+#npCover:not(:has(img)), #cvCollage:not(:has(img)), #pdCollage:not(:has(img)) { background: url('icons/cover-default.png') center / contain no-repeat; border: 0; box-shadow: none; }
+#npCover:not(:has(img)) > *, #cvCollage:not(:has(img)) > *, #pdCollage:not(:has(img)) > * { visibility: hidden; }
 /* v1.0.18: 자켓 아래 조작 바 */
 .mini-player.is-inline { position: relative; inset: auto; transform: none; width: 100%; max-width: 420px; margin: 12px auto; flex: none; }
 .mini-player.is-inline #miniCover, .mini-player.is-inline .mini-info { display: none; }
 .mini-player.is-inline .mini-main { justify-content: space-evenly; }
+
+/* v1.0.19: 목록 폭에 맞춘 굵은 조작 바 */
+.mini-player.is-inline { max-width: none; margin: 12px 0; padding: 14px 8px 18px; border-radius: 20px; }
+.mini-player.is-inline .mini-main { gap: 0; }
+.mini-player.is-inline .mini-mode, .mini-player.is-inline .mini-btn { width: 56px; height: 56px; border-radius: 50%; }
+.mini-player.is-inline .mini-mode .icon { width: 28px; height: 28px; stroke-width: 3.4; }
+.mini-player.is-inline .mini-btn { color: var(--text, #fff); }
+.mini-player.is-inline .mini-btn .icon { width: 34px; height: 34px; }
+.mini-player.is-inline #miniPlay { width: 68px; height: 68px; background: var(--accent); color: #fff; box-shadow: 0 8px 22px rgba(236, 72, 153, .4); }
+.mini-player.is-inline .mini-mode:active, .mini-player.is-inline .mini-btn:active { transform: scale(.9); }
+.mini-player.is-inline .mini-progress { left: 20px; right: 20px; bottom: 7px; height: 5px; border-radius: 9px; overflow: hidden; }
