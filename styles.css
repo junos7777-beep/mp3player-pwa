@@ -1553,3 +1553,5 @@ html[data-theme="light"] .collage-lg { box-shadow: 0 14px 34px rgba(24, 24, 27, 
 .list-tools[hidden], #topbarTitle[hidden] { display: none; }
 .tool-btn { -webkit-appearance: none; appearance: none; height: 40px; padding: 0 11px; border-radius: 12px; border: 1px solid var(--border); background: rgba(127,127,135,.16); color: inherit; font: inherit; font-size: 13px; font-weight: 700; white-space: nowrap; text-align: center; }
 @media (max-width: 420px) { .tool-btn { padding: 0 8px; font-size: 12px; } .topbar-actions { gap: 4px; } .topbar-actions .pill-btn { padding-left: 10px; padding-right: 10px; } }
+
+.track-swipe-hide { right: 76px; left: auto; background: #52525b; font-size: 12px; line-height: 1.3; }

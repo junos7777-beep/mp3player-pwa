@@ -11,7 +11,7 @@
   'use strict';
 
   /* ───────────────────────── 1. 상수 ───────────────────────── */
-  const APP_VERSION = '1.0.22';
+  const APP_VERSION = '1.0.23';
 
   const KEYS = {
     tracks: 'SavedTracks_v1',
@@ -1012,6 +1012,7 @@
   }
 
   async function playTrack(trackID, queue, autoPlay) {
+    if (hidden().delete(trackID)) saveHidden();
     if (orphan) {
       const p = orphanPosition(orphan);
       // ▶(현재 곡)를 누른 경우에만 계산한 위치에서 이어 재생
@@ -2495,7 +2496,8 @@
     const reorderOpen = false; // v1.0.8: 위로/아래로 버튼 제거
     const rowLabel = canReorder ? `${t.title} 재생 · 탭하면 위/아래로 옮기는 버튼이 열립니다` : `${t.title} 재생`;
     return `<div class="track-row-wrap" data-track-id="${esc(t.id)}" data-playlist-id="${playlistID ? esc(playlistID) : ''}">
-      <button class="track-swipe-del" type="button" data-action="swipeDelete" data-id="${esc(t.id)}" data-playlist-id="${playlistID ? esc(playlistID) : ''}" aria-label="삭제">삭제</button>
+      <button class="track-swipe-del" type="button" data-action="swipeDelete" data-id="${esc(t.id)}" data-playlist-id="${playlistID ? esc(playlistID) : ''}" aria-label="삭제">${playlistID ? '삭제' : '파일 삭제'}</button>
+      ${playlistID ? '' : `<button class="track-swipe-del track-swipe-hide" type="button" data-action="swipeHide" data-id="${esc(t.id)}">리스트에서<br>삭제</button>`}
       <div class="track-row${isCurrent ? ' is-current' : ''}" data-track-id="${esc(t.id)}" role="button" tabindex="0" aria-label="${esc(rowLabel)}">
         <div class="track-main">
           <span class="track-drag-handle" aria-label="순서 이동">⋮⋮</span>
@@ -2518,7 +2520,16 @@
   const SHUFFLE_KEY = 'MP3PlayerShuffle_v1';
   let shuffleKeys = null;
   const saveShuffle = () => lsSet(SHUFFLE_KEY, JSON.stringify(shuffleKeys));
-  function playOrder(ids) {
+  /* v1.0.23: '리스트에서 삭제'한 곡은 파일은 두고 재생 순서에서만 제외 */
+  const HIDDEN_KEY = 'MP3PlayerHidden_v1';
+  let hiddenSet = null;
+  function hidden() {
+    if (!hiddenSet) { let a = []; try { a = JSON.parse(lsGet(HIDDEN_KEY)) || []; } catch (e) { a = []; } hiddenSet = new Set(a); }
+    return hiddenSet;
+  }
+  const saveHidden = () => lsSet(HIDDEN_KEY, JSON.stringify(Array.from(hidden())));
+  function playOrder(list) {
+    const ids = hidden().size ? list.filter((id) => !hidden().has(id) || id === state.currentTrackID) : list;
     if (!state.isShuffle) {
       if (shuffleKeys || lsGet(SHUFFLE_KEY)) { shuffleKeys = null; lsRemove(SHUFFLE_KEY); }
       return ids;
@@ -3754,6 +3765,12 @@
       const actionEl = e.target.closest('[data-action]');
       if (actionEl) {
         const action = actionEl.dataset.action;
+        if (action === 'swipeHide') {
+          e.stopPropagation();
+          hidden().add(actionEl.dataset.id); saveHidden(); renderAll();
+          showToast('리스트에서 뺐어요. 파일은 남아 있습니다.');
+          return;
+        }
         if (action === 'swipeDelete') {
           e.stopPropagation();
           const tid = actionEl.dataset.id;
@@ -4033,7 +4050,7 @@
     /* ── 플레이리스트 좌측 스와이프 삭제 + 위/아래 드래그 순서 이동 ── */
     (function bindTrackSwipeAndReorder() {
       let sx = 0, sy = 0, dx = 0, lock = null, activeRow = null;
-      const SWIPE_W = 76;
+      let SWIPE_W = 76;
 
       let dragging = false; let pressTimer = null; let swallowUntil = 0;
       const cancelPress = () => { clearTimeout(pressTimer); pressTimer = null; };
@@ -4084,6 +4101,7 @@
               renderAll();
               return;
             }
+            ids = ids.concat(full.filter((id) => !ids.includes(id))); // 리스트에서 뺀 곡은 뒤에 보존
             if (plId) {
               const pl = playlistByID(plId);
               if (pl) {
@@ -4131,6 +4149,7 @@
         document.querySelectorAll('.track-row.is-swiped').forEach((el) => {
           if (el !== row) { el.classList.remove('is-swiped'); el.style.transform = ''; }
         });
+        SWIPE_W = row.closest('.track-row-wrap')?.querySelector('.track-swipe-hide') ? 152 : 76;
         activeRow = row; sx = e.clientX; sy = e.clientY; dx = 0; lock = null;
         row.style.transition = 'none';
         const wrap = row.closest('.track-row-wrap');
@@ -4304,6 +4323,13 @@
       updateMediaSession();
       broadcastSyncState(true);
     });
+    // v1.0.23: 다른 소리에 끼어들기를 당하면 완전히 정지 (자동 재개 안 함)
+    if (navigator.audioSession && navigator.audioSession.addEventListener) {
+      navigator.audioSession.addEventListener('statechange', () => {
+        if (navigator.audioSession.state !== 'interrupted' || state.ytActive || audioEl.paused) return;
+        audioEl.pause();
+      });
+    }
     audioEl.addEventListener('pause', () => {
       if (state.ytActive || sync.applyingRemote) return;
       // 실제로 멈춘 게 아니라 트랙 전환을 위해 잠시 멈춘 경우는 건너뜁니다.
@@ -4663,7 +4689,7 @@
     open.type = 'button'; open.className = 'pill-btn'; open.textContent = '관리';
     document.querySelector('.topbar-actions').prepend(open);
     open.addEventListener('click', () => {
-      panel(`${btn('select', '여러 곡 선택')}<p>정렬</p>${btn('s:title', '제목순')}${btn('s:artist', '가수순')}${btn('s:added', '최근 추가순')}
+      panel(`${btn('select', '여러 곡 선택')}${hidden().size ? btn('unhide', `리스트에서 뺀 곡 되돌리기 (${hidden().size})`) : ''}<p>정렬</p>${btn('s:title', '제목순')}${btn('s:artist', '가수순')}${btn('s:added', '최근 추가순')}
         <p class="sleep-panel-status">${esc(sleepTimerLabel())}</p>${btn('t:15', '15분')}${btn('t:30', '30분')}${btn('t:60', '60분')}${btn('t:song', '곡 끝')}${btn('t:0', '끄기')}
         <p>백업 (음악 파일 제외)</p>${btn('backup', '백업 저장')}<label class="x-file">백업 복원<input type="file" accept=".json,application/json" hidden></label>`);
     });
@@ -4678,6 +4704,7 @@
       const k = b.dataset.x;
       if (k === 'close') closePanel();
       else if (k === 'select') openSelect();
+      else if (k === 'unhide') { hidden().clear(); saveHidden(); closePanel(); renderAll(); }
       else if (k === 'all') {
         const boxes = Array.from(document.querySelectorAll('#xPanel label:not([hidden]) input'));
         const on = boxes.some((i) => !i.checked); boxes.forEach((i) => { i.checked = on; });
