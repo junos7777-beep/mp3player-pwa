@@ -11,7 +11,7 @@
   'use strict';
 
   /* ───────────────────────── 1. 상수 ───────────────────────── */
-  const APP_VERSION = '1.0.8';
+  const APP_VERSION = '1.0.9';
 
   const KEYS = {
     tracks: 'SavedTracks_v1',
@@ -450,7 +450,7 @@
   }
 
   const LIVE_RESUME_MAX_MS = 6 * 60 * 60 * 1000;
-  const launchResume = { wanted: false, finished: false, savedAt: 0 };
+  const launchResume = { wanted: false, finished: false, savedAt: 0, ownerId: null };
   let lastGoodPlaybackTime = 0;
   let lastSessionSaveAt = 0;
   let userPausedPlayback = false;
@@ -650,6 +650,7 @@
       state.isPlaying = false;
       launchResume.wanted = false;
       launchResume.finished = false;
+      launchResume.ownerId = null;
       if (snap) {
         if (snap.playbackRate != null) state.playbackRate = snap.playbackRate;
         if (snap.trackID && snap.trackID === state.currentTrackID) {
@@ -659,6 +660,9 @@
           launchResume.wanted = !!snap.savedIsPlaying && !restored.finished;
           launchResume.finished = !!restored.finished;
           launchResume.savedAt = snap.savedAt;
+          launchResume.ownerId = snap.ctxId || null;
+          // 이전 화면이 아직 재생 중일 수 있으므로, 첫 화면부터 재생 중·현재 위치로 보여 줍니다.
+          if (launchResume.wanted) state.isPlaying = true;
         }
       }
     })();
@@ -1836,26 +1840,28 @@
       if (isFollower() || isSyncOwner() || localAudioActuallyPlaying()) return;
       const others = await countOtherAppClients();
       const claim = foreignPlaybackClaim();
-      if (others > 0 && mirror && mirror.isPlaying && mirror.trackID) {
+      const snap = loadSessionSnapshot();
+      const mirrorFresh = !!(mirror && mirror.isPlaying && mirror.trackID && (Date.now() - (Number(mirror.at) || 0) < 4000));
+      const claimFresh = !!(claim && claim.playing && claim.fresh);
+      // 아이패드 홈 화면 앱은 다시 열 때 이전 화면이 남아 재생을 이어갈 수 있습니다.
+      // 서비스 워커가 그 화면을 못 세더라도, 방금까지 재생 기록이 있으면 그 재생을 따라갑니다.
+      if (mirrorFresh) {
         followExtrapolatedRemote(mirror);
         return;
       }
-      if (others > 0) {
-        const snap = loadSessionSnapshot();
-        if (claim && claim.playing && snap && snap.trackID) {
-          followExtrapolatedRemote({
-            type: 'STATE',
-            from: claim.ctxId,
-            ownerId: claim.ctxId,
-            trackID: snap.trackID,
-            isPlaying: true,
-            currentTime: snap.currentTime,
-            duration: snap.duration || state.duration,
-            playbackRate: snap.playbackRate || state.playbackRate,
-            at: snap.savedAt || Date.now()
-          });
-          return;
-        }
+      if ((claimFresh || others > 0) && snap && snap.savedIsPlaying && snap.trackID && snap.ctxId && snap.ctxId !== sync.ctxId) {
+        followExtrapolatedRemote({
+          type: 'STATE',
+          from: snap.ctxId,
+          ownerId: snap.ctxId,
+          trackID: snap.trackID,
+          isPlaying: true,
+          currentTime: snap.currentTime,
+          duration: snap.duration || state.duration,
+          playbackRate: snap.playbackRate || state.playbackRate,
+          at: snap.savedAt || Date.now()
+        });
+        return;
       }
       reconcileWithActualPlayback();
       await resumeLaunchPlaybackIfNeeded();
@@ -1875,7 +1881,8 @@
       if (sync.stateSeq > seqAtProbe) return; // 소유자 생존 확인됨(STATE 수신)
       // 백그라운드에서 소유자 스크립트가 멈춰도 소리는 계속될 수 있습니다. 바로 정지 화면으로 되돌리지 않고
       // 마지막 재생 위치를 벽시계로 이어서 보여 준 뒤, 조작이 오면 그때 이 화면이 재생을 이어받습니다.
-      if (sync.remote && sync.remote.isPlaying) {
+      const claim = foreignPlaybackClaim();
+      if (sync.remote && sync.remote.isPlaying && claim && claim.playing && claim.age < 2500) {
         state.isPlaying = true;
         startTicker();
         renderAll();
@@ -4306,6 +4313,11 @@
       if (!audioEl.src || !state.audioReady) return;
       const t = Number(audioEl.currentTime);
       if (Number.isFinite(t)) state.currentTime = t;
+      // 백그라운드에서는 타이머가 느려져도 재생 위치 기록은 계속 남깁니다.
+      if (!audioEl.paused) {
+        saveLiveSession(false);
+        broadcastSyncState(false);
+      }
       updateTimeUI();
     });
     audioEl.addEventListener('ended', () => {
@@ -4441,23 +4453,21 @@
       return;
     }
     if (isFollower()) { launchResume.wanted = false; return; }
-    const others = await countOtherAppClients();
     const claim = foreignPlaybackClaim();
-    if (others > 0 && claim && claim.playing) {
-      const snap = loadSessionSnapshot();
-      if (snap && snap.trackID) {
-        followExtrapolatedRemote({
-          type: 'STATE',
-          from: claim.ctxId,
-          ownerId: claim.ctxId,
-          trackID: snap.trackID,
-          isPlaying: true,
-          currentTime: snap.currentTime,
-          duration: snap.duration || state.duration,
-          playbackRate: snap.playbackRate || state.playbackRate,
-          at: snap.savedAt || Date.now()
-        });
-      }
+    const snap = loadSessionSnapshot();
+    const others = await countOtherAppClients();
+    if (others > 0 && claim && claim.playing && snap && snap.trackID) {
+      followExtrapolatedRemote({
+        type: 'STATE',
+        from: claim.ctxId,
+        ownerId: claim.ctxId,
+        trackID: snap.trackID,
+        isPlaying: true,
+        currentTime: snap.currentTime,
+        duration: snap.duration || state.duration,
+        playbackRate: snap.playbackRate || state.playbackRate,
+        at: snap.savedAt || Date.now()
+      });
       return;
     }
     if (others > 0) {
@@ -4825,10 +4835,33 @@
 
     applyTheme(state.themePref);
     initSync();
+    if (launchResume.wanted && launchResume.ownerId && launchResume.ownerId !== sync.ctxId && currentTrack()) {
+      followExtrapolatedRemote({
+        type: 'STATE',
+        from: launchResume.ownerId,
+        ownerId: launchResume.ownerId,
+        trackID: state.currentTrackID,
+        isPlaying: true,
+        currentTime: state.currentTime,
+        duration: state.duration,
+        playbackRate: state.playbackRate,
+        at: Date.now()
+      });
+    }
     renderAll();
     if (currentTrack()) updateMediaSession();
-    setTimeout(() => { resumeLaunchPlaybackIfNeeded(); }, 800);
-    setTimeout(() => { resumeLaunchPlaybackIfNeeded(); }, 1800);
+    const launchSeq = sync.stateSeq;
+    setTimeout(() => {
+      if (sync.stateSeq > launchSeq) return; // 이전 화면이 살아 있어 실시간 상태를 보냄
+      if (isFollower()) {
+        sync.ownerId = null;
+        sync.remote = null;
+        sync.lastRemoteAt = 0;
+      }
+      const snap = loadSessionSnapshot();
+      if (snap && snap.savedIsPlaying) launchResume.wanted = true;
+      resumeLaunchPlaybackIfNeeded();
+    }, 1100);
     loadAllArtworkURLs().then(() => { if (artworkURLs.size) renderAll(); });
 
     registerServiceWorker();
