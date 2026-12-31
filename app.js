@@ -883,6 +883,7 @@
   }
 
   function persistProgress(force) {
+    if (superseded) return;
     const t = currentTrack();
     if (!t || !(state.duration > 0)) return;
     const now = Date.now();
@@ -1203,6 +1204,7 @@
   }
 
   function handleEnded() {
+    if (checkClaim()) return; // 밀려난 창은 다음 곡으로 넘어가지 않음
     state.isPlaying = false;
     stopTicker();
     persistProgress(true);
@@ -1696,6 +1698,47 @@
     stateSeq: 0
   };
 
+  /* v1.0.10: 재생 소유권. 가장 최근에 재생을 시작한 창만 소리를 냄.
+     메시지가 안 닿는 창도 재생 중에 스스로 확인할 수 있게 저장소에 기록 */
+  const CLAIM_KEY = 'MP3PlayerClaim_v1';
+  let myClaimAt = 0; let superseded = false; let idbCheckedAt = 0;
+  function claimPlayback() {
+    myClaimAt = Date.now(); superseded = false;
+    const claim = { id: sync.ctxId, at: myClaimAt };
+    lsSet(CLAIM_KEY, JSON.stringify(claim));
+    idbPut(CLAIM_KEY, claim).catch(() => {});
+  }
+  function yieldIfOlder(claim) {
+    if (!claim || claim.id === sync.ctxId || !(claim.at > myClaimAt)) return false;
+    superseded = true;
+    if (!audioEl.paused) {
+      state.isPlaying = false;
+      stopTicker();
+      pauseLocalAudio();
+      renderAll();
+    }
+    return true;
+  }
+  function checkClaim() {
+    let c = null;
+    try { c = JSON.parse(lsGet(CLAIM_KEY)); } catch (e) { c = null; }
+    if (yieldIfOlder(c)) return true;
+    if (Date.now() - idbCheckedAt > 1000) {
+      idbCheckedAt = Date.now();
+      idbGet(CLAIM_KEY).then(yieldIfOlder).catch(() => {});
+    }
+    return superseded;
+  }
+  function initClaim() {
+    audioEl.addEventListener('play', () => {
+      // 뒤에 있는 밀려난 창은 다시 소유권을 가져오지 못함
+      if (document.hidden && checkClaim()) return;
+      claimPlayback();
+    });
+    audioEl.addEventListener('timeupdate', () => { if (!audioEl.paused) checkClaim(); });
+    window.addEventListener('storage', (e) => { if (e.key === CLAIM_KEY) checkClaim(); });
+  }
+
   function isFollower() {
     return !!(sync.ownerId && sync.ownerId !== sync.ctxId && sync.remote);
   }
@@ -1722,7 +1765,7 @@
   }
 
   function postSyncMessage(msg, mirrorToLS) {
-    if (!msg) return;
+    if (!msg || (superseded && msg.type === 'STATE')) return;
     try { if (sync.channel) sync.channel.postMessage(msg); } catch (e) { /* ignore */ }
     if (mirrorToLS) {
       try {
@@ -1815,6 +1858,8 @@
       }
     }
     if (msg.to && msg.to !== sync.ctxId) return;
+    // 내가 최신 소유자로 재생 중이면 다른 창의 상태는 무시
+    if (msg.type === 'STATE' && myClaimAt && !superseded && !audioEl.paused) return;
     if (msg.type === 'SYNC_REQUEST') { handleSyncRequest(msg); return; }
     if (msg.type === 'STATE') { handleRemoteSyncState(msg); return; }
     if (msg.type === 'CMD') { handleSyncCommand(msg); return; }
@@ -4594,6 +4639,7 @@
     if (TAB_LABELS[h]) state.tab = h;
 
     applyTheme(state.themePref);
+    initClaim();
     initSync();
     renderAll();
     setTimeout(syncFromMirror, 1500); // 살아 있는 이전 창이 먼저 응답할 시간을 줌
