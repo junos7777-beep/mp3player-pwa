@@ -11,7 +11,7 @@
   'use strict';
 
   /* ───────────────────────── 1. 상수 ───────────────────────── */
-  const APP_VERSION = '1.0.20';
+  const APP_VERSION = '1.0.21';
 
   const KEYS = {
     tracks: 'SavedTracks_v1',
