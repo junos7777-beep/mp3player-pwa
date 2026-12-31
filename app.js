@@ -11,7 +11,7 @@
   'use strict';
 
   /* ───────────────────────── 1. 상수 ───────────────────────── */
-  const APP_VERSION = '1.0.14';
+  const APP_VERSION = '1.0.15';
 
   const KEYS = {
     tracks: 'SavedTracks_v1',
@@ -2805,6 +2805,7 @@
   function renderMiniPlayer() {
     const mini = $('#miniPlayer');
     const t = currentTrack();
+    document.body.classList.toggle('is-playing', !!state.isPlaying); // 레코드판 회전
     if (!t) { mini.hidden = true; return; }
     mini.hidden = false;
     const art = trackArtURL(t);
@@ -2812,14 +2813,13 @@
     $('#miniTitle').textContent = t.title;
     $('#miniPlayIcon').setAttribute('href', state.isPlaying ? '#i-pause' : '#i-play');
     $('#miniPlay').setAttribute('aria-label', state.isPlaying ? '일시정지' : '재생');
-    const mark = (sel, on, text) => {
+    const mark = (sel, on) => {
       const el = $(sel);
       el.classList.toggle('is-on', on);
       el.setAttribute('aria-pressed', String(on));
-      el.querySelector('span').textContent = text;
     };
-    mark('#miniShuffle', !!state.isShuffle, state.isShuffle ? '셔플 켬' : '셔플 끔');
-    mark('#miniRepeat', state.repeatMode !== 'off', { off: '반복 끔', all: '전곡', one: '한 곡' }[state.repeatMode]);
+    mark('#miniShuffle', !!state.isShuffle);
+    mark('#miniRepeat', state.repeatMode !== 'off');
     $('#miniRepeat use').setAttribute('href', state.repeatMode === 'one' ? '#i-repeat-one' : '#i-repeat');
     $('#miniRepeat').setAttribute('aria-label', REPEAT_LABEL[state.repeatMode]);
     updateMiniTime();
