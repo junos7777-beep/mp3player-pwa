@@ -11,7 +11,7 @@
   'use strict';
 
   /* ───────────────────────── 1. 상수 ───────────────────────── */
-  const APP_VERSION = '1.0.21';
+  const APP_VERSION = '1.0.22';
 
   const KEYS = {
     tracks: 'SavedTracks_v1',
@@ -2620,6 +2620,10 @@
       title.textContent = TAB_LABELS[tab] || 'MP3Player';
       newBtn.hidden = tab !== 'playlists';
     }
+    // v1.0.22: 보관함·플레이리스트 안에서는 제목 대신 정렬·선택 버튼
+    const tools = tab === 'library' || !!pl;
+    $('#listTools').hidden = !tools;
+    title.hidden = tab === 'library' && !pl;
     $$('.tab-btn').forEach((b) => b.setAttribute('aria-current', String(b.dataset.tab === tab)));
   }
 
@@ -4568,8 +4572,10 @@
 
   async function sortList(by) {
     const pl = openList();
-    if (!await confirmModal({ title: '정렬할까요?', message: '지금 순서는 새 순서로 바뀝니다.', confirmLabel: '정렬' })) return;
+    if (!await confirmModal({ title: '정렬할까요?', message: '지금 순서는 새 순서로 바뀌고, 셔플은 꺼집니다.', confirmLabel: '정렬' })) return;
+    state.isShuffle = false;
     const cmp = (a, b) => by === 'added' ? String(b.addedAt).localeCompare(String(a.addedAt))
+      : by === 'oldest' ? String(a.addedAt).localeCompare(String(b.addedAt))
       : String(a[by]).localeCompare(String(b[by]), 'ko', { numeric: true });
     const sorted = (pl ? pl.trackIDs.map(trackByID).filter(Boolean) : state.tracks.slice()).sort(cmp);
     const ids = sorted.map((t) => t.id);
@@ -4651,6 +4657,8 @@
   }
 
   function bindExtras() {
+    $('#sortSelect').addEventListener('change', (e) => { const by = e.target.value; e.target.value = ''; if (by) sortList(by); });
+    $('#selectBtn').addEventListener('click', openSelect);
     const open = document.createElement('button');
     open.type = 'button'; open.className = 'pill-btn'; open.textContent = '관리';
     document.querySelector('.topbar-actions').prepend(open);
