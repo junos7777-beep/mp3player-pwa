@@ -1639,8 +1639,9 @@
     set('stop', () => { if (state.isPlaying) togglePlay(); persistProgress(true); });
     set('previoustrack', () => prevTrack());
     set('nexttrack', () => nextTrack(true));
-    set('seekbackward', (details) => seekBy(-((details && details.seekOffset) || SEEK_STEP)));
-    set('seekforward', (details) => seekBy((details && details.seekOffset) || SEEK_STEP));
+    // v1.0.11: 10초 이동 대신 제어 센터에 이전 곡·다음 곡 버튼 표시
+    set('seekbackward', null);
+    set('seekforward', null);
     set('seekto', (details) => { if (details && typeof details.seekTime === 'number') seekTo(details.seekTime); });
   }
 
@@ -3806,6 +3807,7 @@
       if ((e.key === 'Enter' || e.key === ' ') && e.target === $('#miniPlayer')) { e.preventDefault(); openNowPlaying(); }
     });
     $('#miniPlay').addEventListener('click', (e) => { e.stopPropagation(); togglePlay(); });
+    $('#miniPrev').addEventListener('click', (e) => { e.stopPropagation(); prevTrack(); });
     $('#miniNext').addEventListener('click', (e) => { e.stopPropagation(); nextTrack(true); });
 
     /* ── 지금 재생 중 ── */
@@ -4625,6 +4627,8 @@
   }
 
   async function init() {
+    // v1.0.12: 다른 앱 소리와 섞이지 않는 '재생' 오디오 세션 (Safari 16.4 이상)
+    try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch (e) { /* 미지원 */ }
     restoreWindowSize();
     bindEvents();
     bindExtras();
